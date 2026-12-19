@@ -2,6 +2,7 @@ package mux
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -101,10 +102,15 @@ func (p *peer) writeBytes(b []byte) {
 	p.t.Helper()
 	p.conn.SetWriteDeadline(time.Now().Add(wait))
 	if _, err := p.conn.Write(b); err != nil {
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			p.t.Fatalf("the session did not read frame % x within %v", b, wait)
+		// Print the header and the start of the payload, not all of a large frame.
+		shown, more := b, ""
+		if len(b) > 32 {
+			shown, more = b[:32], fmt.Sprintf(" ... (%d bytes)", len(b))
 		}
-		p.t.Fatalf("the session closed the connection before it read frame % x: %v", b, err)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			p.t.Fatalf("the session did not read frame % x%s within %v", shown, more, wait)
+		}
+		p.t.Fatalf("the session closed the connection before it read frame % x%s: %v", shown, more, err)
 	}
 }
 
@@ -329,6 +335,26 @@ func TestAcceptSYNOnData(t *testing.T) {
 
 	accept := start(s.Accept)
 	p.expect(ackStream2)
+	awaitStream(t, "Accept", accept)
+}
+
+// TestAcceptSYNWithWindow checks a stream that the peer opens with a window
+// update whose length is not 0. The peer does that to offer a larger window.
+// The length is not the size of a payload: the next frame follows at once.
+func TestAcceptSYNWithWindow(t *testing.T) {
+	conn, p := newPeer(t)
+	s := Client(conn)
+
+	p.writeBytes([]byte{0, 1, 0, 1, 0, 0, 0, 2, 0, 0x10, 0, 0})
+	accept := start(s.Accept)
+	p.expect(ackStream2)
+	awaitStream(t, "Accept", accept)
+
+	p.write(syn(4))
+	accept = start(s.Accept)
+	if got, want := p.read(), ack(4); got != want {
+		t.Fatalf("Accept sent %+v, want %+v", got, want)
+	}
 	awaitStream(t, "Accept", accept)
 }
 
