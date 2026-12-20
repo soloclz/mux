@@ -163,10 +163,21 @@ func TestAfterCloseWrite(t *testing.T) {
 // goroutines write to the same stream. On the connection, the FIN is the last
 // frame of the stream and there is only one: each Write either sends its data
 // before the FIN or returns ErrWriteClosed.
-//
-// A session that tests "is the stream closed?" and writes the frame as two
-// separate steps passes most of the time, so the test has many rounds.
 func TestCloseWriteConcurrent(t *testing.T) {
+	endWhileWriting(t, (*Stream).CloseWrite, fin(1), ErrWriteClosed, true)
+}
+
+// endWhileWriting calls end from two goroutines while eight goroutines write
+// to the same stream. It fails the test unless the session sends the frame
+// mark one time only, each Write either sends its data or returns stopped,
+// and all calls return.
+//
+// If markIsLast is true, mark must also be the last frame of the stream: the
+// data of each Write that returns no error comes before it. A session that
+// tests "has the stream ended?" and writes the frame as two separate steps
+// passes that most of the time, so there are many rounds.
+func endWhileWriting(t *testing.T, end func(*Stream) error, mark header, stopped error, markIsLast bool) {
+	t.Helper()
 	for round := range 50 {
 		conn, p := newPeer(t)
 		s := Client(conn)
@@ -178,7 +189,7 @@ func TestCloseWriteConcurrent(t *testing.T) {
 		for range 8 {
 			calls = append(calls, start(func() (int, error) {
 				for n := 0; ; n++ {
-					if _, err := st.Write([]byte{'x'}); errors.Is(err, ErrWriteClosed) {
+					if _, err := st.Write([]byte{'x'}); errors.Is(err, stopped) {
 						return n, nil
 					} else if err != nil {
 						return n, err
@@ -186,11 +197,11 @@ func TestCloseWriteConcurrent(t *testing.T) {
 				}
 			}))
 		}
-		closeNow := make(chan struct{})
+		endNow := make(chan struct{})
 		for range 2 {
 			calls = append(calls, start(func() (int, error) {
-				<-closeNow
-				return 0, st.CloseWrite()
+				<-endNow
+				return 0, end(st)
 			}))
 		}
 		// When all calls have returned, the session sends nothing more for
@@ -208,35 +219,36 @@ func TestCloseWriteConcurrent(t *testing.T) {
 			return written, err
 		})
 
-		closeAt := 1 + round*7%40
-		received, sawFIN := 0, false
+		endAt := 1 + round*7%40
+		received, sawMark := 0, false
 		for {
 			h := p.read()
 			if h == syn(3) {
 				break
 			}
+			isData := h.Type == typeData && h.StreamID == 1 && h.Flags == 0 && h.Length > 0
 			switch {
-			case sawFIN:
-				t.Fatalf("round %d: the session sent %+v after the FIN of stream 1", round, h)
-			case h == fin(1):
-				sawFIN = true
-			case h.Type == typeData && h.StreamID == 1 && h.Flags == 0 && h.Length > 0:
+			case h == mark && !sawMark:
+				sawMark = true
+			case isData && !(sawMark && markIsLast):
 				received += len(p.readPayload(h.Length))
-				if received == closeAt {
-					close(closeNow)
+				if received == endAt {
+					close(endNow)
 				}
 				if received > 100_000 {
-					t.Fatalf("round %d: Write continues after CloseWrite returned: the peer got %d bytes and no FIN", round, received)
+					t.Fatalf("round %d: Write continues: the peer got %d bytes", round, received)
 				}
+			case sawMark:
+				t.Fatalf("round %d: the session sent %+v after %+v", round, h, mark)
 			default:
-				t.Fatalf("round %d: the session sent %+v, want a data frame for stream 1 or its FIN", round, h)
+				t.Fatalf("round %d: the session sent %+v, want a data frame for stream 1 or %+v", round, h, mark)
 			}
 		}
-		if !sawFIN {
-			t.Fatalf("round %d: all calls returned, but the session sent no FIN", round)
+		if !sawMark {
+			t.Fatalf("round %d: all calls returned, but the session did not send %+v", round, mark)
 		}
-		if written := await(t, "the calls of Write and CloseWrite", finished); written != received {
-			t.Fatalf("round %d: Write returned no error for %d bytes, but the peer got %d bytes before the FIN", round, written, received)
+		if written := await(t, "the calls on the stream", finished); written != received {
+			t.Fatalf("round %d: Write returned no error for %d bytes, but the peer got %d bytes", round, written, received)
 		}
 	}
 }
@@ -465,14 +477,6 @@ func TestHalfClose(t *testing.T) {
 	}
 }
 
-// withClose adds a Close method that does nothing, so that a Stream can go
-// into relay.Relay. Relay finds CloseWrite through the embedded *Stream.
-//
-// TODO(M4 step 4): Stream gets its own Close; remove this type.
-type withClose struct{ *Stream }
-
-func (withClose) Close() error { return nil }
-
 // tcpPair returns the two ends of a TCP connection on the loopback interface.
 // The test closes both ends when it finishes.
 func tcpPair(t *testing.T) (dialed, accepted *net.TCPConn) {
@@ -504,7 +508,9 @@ func tcpPair(t *testing.T) (dialed, accepted *net.TCPConn) {
 // The app sends a request and closes its write side. The target reads up to
 // io.EOF and only then sends the reply. The app must get all of the reply.
 // Without CloseWrite on the stream, Relay closes the stream when the request
-// ends, and the reply is lost.
+// ends, and the reply is lost. Each Relay calls Close on its stream when the
+// two directions have ended: that Close must not send an RST, which can
+// arrive before the other Relay has read all of the reply.
 func TestRelayHalfClose(t *testing.T) {
 	conns := []struct {
 		name string
@@ -530,8 +536,8 @@ func TestRelayHalfClose(t *testing.T) {
 			run := func(p, q io.ReadWriteCloser) <-chan result[struct{}] {
 				return start(func() (struct{}, error) { return struct{}{}, relay.Relay(p, q) })
 			}
-			near := run(appSide, withClose{x})
-			far := run(withClose{y}, targetSide)
+			near := run(appSide, x)
+			far := run(y, targetSide)
 
 			request, reply := pattern(1, 100*1024), pattern(2, 200*1024)
 
