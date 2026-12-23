@@ -12,10 +12,19 @@ import (
 // takes them.
 const acceptBacklog = 256
 
-// maxPayloadSize is the largest payload that a data frame from the peer can
-// have. It is the initial receive window of a stream in the yamux
-// specification. A frame with a larger payload breaks the protocol.
+// maxPayloadSize is the window of a stream in each direction when the stream
+// opens: the yamux specification gives 256 KiB. It is also the largest
+// payload that a data frame from the peer can have, because no frame can be
+// larger than a full window. A frame with a larger payload breaks the
+// protocol.
 const maxPayloadSize = 256 * 1024
+
+// maxFrameSize is the largest payload that Write puts in one data frame.
+// While a frame goes out, no other stream can write to the connection, so a
+// small frame lets the other streams send sooner. It is the size of the
+// buffer of io.Copy: one Write of a relay is one frame. It is no limit for
+// the frames of the peer.
+const maxFrameSize = 32 * 1024
 
 var (
 	// ErrWriteClosed is the error of a Write on a stream after CloseWrite.
@@ -72,6 +81,12 @@ type Session struct {
 // program does not use any more must get a Close, also after CloseWrite and
 // io.EOF: Close is what removes the stream from its Session.
 //
+// Each direction has a window of 256 KiB. The peer can send that many bytes
+// before Read takes data; after that it waits until Read takes data. Thus a
+// stream that no goroutine reads holds 256 KiB at most, and does not stop the
+// other streams of the session. Write waits in the same way when the peer
+// does not read.
+//
 // The methods of a Stream are safe to call at the same time from different
 // goroutines.
 type Stream struct {
@@ -79,12 +94,13 @@ type Stream struct {
 	id uint32
 	// session is the Session that the stream belongs to.
 	session *Session
-	// recvLock protects the fields below it, as far as cond. They are the
-	// direction from the peer and the two ways in which the stream ends
-	// before its time. No goroutine holds recvLock while it waits for the
-	// connection, so the receive goroutine can lock it. A goroutine that
-	// holds it can lock streamsLock of the session, but not sendLock.
-	recvLock sync.Mutex
+	// stateLock protects the fields below it, as far as cond: all the state
+	// of the stream. A goroutine holds it for a short time only. It must not
+	// write to the connection while it holds stateLock, because that write
+	// can wait for the peer. Thus the receive goroutine and Close can always
+	// lock stateLock. A goroutine that holds it can lock streamsLock of the
+	// session, but not sendLock.
+	stateLock sync.Mutex
 	// buf holds the data that arrived from the peer and that Read has not
 	// taken yet.
 	buf bytes.Buffer
@@ -99,19 +115,37 @@ type Stream struct {
 	// receivedRST is true when the peer has sent RST. It stays true.
 	receivedRST bool
 
-	// cond wakes all the goroutines that wait in Read. Its lock is recvLock.
-	// Each change of a field that recvLock protects comes with a Broadcast.
+	// sentFIN is true after CloseWrite. It stays true.
+	sentFIN bool
+
+	// sendWindow is the number of bytes that Write can send before it must
+	// wait. Write decreases it, and a window update from the peer increases
+	// it.
+	sendWindow uint32
+
+	// receiveWindow is the number of bytes that the peer can send. A data
+	// frame from the peer decreases it when the header of the frame arrives.
+	// Read increases it when it gives window back to the peer.
+	receiveWindow uint32
+
+	// taken is the number of bytes that Read took from buf and that Read has
+	// not given back to the peer as window. receiveWindow cannot show this
+	// number: it changes when data arrives, not when Read takes data.
+	taken uint32
+
+	// cond wakes all the goroutines that wait in Read, and a Write that waits
+	// for window. Its lock is stateLock. Each change that such a goroutine
+	// waits for comes with a Broadcast. The goroutines wait for different
+	// things, so each one must look at the state again when it wakes.
 	cond *sync.Cond
 
-	// sendLock protects sentFIN, which is the direction to the peer. Write
-	// and CloseWrite hold it from the test of sentFIN until the frame is on
-	// the connection, so that no data frame follows the FIN. Close holds it
-	// in the same way, so that the stream sends one RST only. A goroutine
-	// that holds it can wait for the peer, and can lock recvLock. The receive
-	// goroutine must not lock it.
+	// sendLock lets only one Write or CloseWrite of the stream run at a
+	// time. It protects no field. A Write holds it until all its frames are
+	// on the connection, so the frames of two Writes do not mix, and no data
+	// frame follows the FIN. A goroutine that holds it can wait for the peer
+	// and for window, and can lock stateLock. The receive goroutine and Close
+	// must not lock sendLock: they cannot wait for a Write.
 	sendLock sync.Mutex
-	// sentFIN is true after CloseWrite.
-	sentFIN bool
 }
 
 // Client returns a Session that uses odd stream IDs. The other end of conn
@@ -181,11 +215,11 @@ func (s *Session) Accept() (*Stream, error) {
 
 // receive reads frames from conn. It queues the streams that the peer opens,
 // gives the payload of each data frame to its stream, and tells a stream when
-// the peer has sent its FIN or its RST. It never writes to conn and never
-// locks writeLock or the sendLock of a stream, so it always goes back to
-// reading. It returns, and closes conn, when a read fails or when the peer
-// breaks the protocol. If acceptQueue is full, it waits until Accept takes a
-// stream.
+// the peer has sent a window update, its FIN or its RST. It never writes to
+// conn and never locks writeLock or the sendLock of a stream, so it always
+// goes back to reading. It returns, and closes conn, when a read fails or
+// when the peer breaks the protocol. If acceptQueue is full, it waits until
+// Accept takes a stream.
 func (s *Session) receive() {
 	defer s.conn.Close()
 
@@ -261,7 +295,22 @@ func (s *Session) receive() {
 			stream.receiveRST()
 		}
 
+		// On a window update, Length is the number of bytes that the peer
+		// lets this end send in addition. The frame can also have SYN or ACK.
+		// The Length of a data frame is not window.
+		if h.Type == typeWindowUpdate && stream != nil {
+			stream.addSendWindow(h.Length)
+		}
+
 		if h.Type == typeData {
+			// The peer must not send more than the window of the stream.
+			// The check is here, when the header arrives: the session must
+			// not allocate memory or wait for a payload that the peer had
+			// no right to send. A stream that is not known has no window;
+			// the limit for its frames is maxPayloadSize, above.
+			if stream != nil && !stream.useReceiveWindow(h.Length) {
+				return
+			}
 
 			// Read the payload also when the stream is not known: the next
 			// header starts after the payload.
@@ -290,7 +339,7 @@ func (s *Session) receive() {
 
 // writeFrame writes p, which is one full frame, to conn. All writes to conn
 // go through writeFrame, so the bytes of two frames do not mix. The caller
-// must not hold streamsLock or the recvLock of a stream: writeFrame can wait
+// must not hold streamsLock or the stateLock of a stream: writeFrame can wait
 // until the peer reads.
 func (s *Session) writeFrame(p []byte) error {
 	s.writeLock.Lock()
@@ -314,41 +363,50 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 	}
 }
 
-// newStream returns a Stream of s that has no data. The caller adds it to
-// streams. cond needs the address of recvLock, so the Stream exists before
+// newStream returns a Stream of s that has no data and a full window in each
+// direction. The caller adds it to streams. cond needs the address of stateLock, so the Stream exists before
 // cond gets its value.
 func newStream(id uint32, s *Session) *Stream {
-	stream := Stream{id: id, session: s}
-	stream.cond = sync.NewCond(&stream.recvLock)
+	stream := Stream{id: id, session: s, sendWindow: maxPayloadSize, receiveWindow: maxPayloadSize}
+	stream.cond = sync.NewCond(&stream.stateLock)
 	return &stream
 }
 
-// Write sends p to the peer in one data frame. It returns when the frame is
-// written to the connection; it does not wait until the peer reads the data.
-// It returns an error if it cannot write to the connection. If p is empty,
-// Write sends nothing.
+// Write sends p to the peer. It returns when all of p is written to the
+// connection; it does not wait until the peer reads the data. It divides p
+// into data frames of at most 32 KiB. If p is empty, Write sends nothing.
+//
+// Write sends only as many bytes as the window lets it send. When the window
+// is empty, Write waits until the peer takes data and sends a window update.
+// More than one Write can run on a stream at the same time: the bytes of one
+// Write stay together.
 //
 // Write sends nothing and returns an error when the stream cannot send:
 // ErrStreamClosed after Close, ErrStreamReset after an RST from the peer, and
 // ErrWriteClosed after CloseWrite.
 //
-// p must not be larger than 256 KiB: the peer ends the session when a data
-// frame is larger.
+// If Close or an RST ends the stream while Write runs, Write sends no more
+// frames, and returns the number of bytes that it sent and the error. A Write
+// that waits for window returns immediately. If the stream ends after Write
+// has sent all of p, Write returns len(p) and nil. If Write cannot write to
+// the connection, it returns the number of bytes that it sent before and the
+// error.
 func (st *Stream) Write(p []byte) (int, error) {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
 
-	st.recvLock.Lock()
+	st.stateLock.Lock()
 	closed := st.closed
 	receivedRST := st.receivedRST
-	st.recvLock.Unlock()
+	sentFIN := st.sentFIN
+	st.stateLock.Unlock()
 	if closed {
 		return 0, ErrStreamClosed
 	}
 	if receivedRST {
 		return 0, ErrStreamReset
 	}
-	if st.sentFIN {
+	if sentFIN {
 		return 0, ErrWriteClosed
 	}
 
@@ -357,26 +415,65 @@ func (st *Stream) Write(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	h := header{Type: typeData, StreamID: st.id, Length: uint32(length)}
-	hBytes := h.encode()
-	err := st.session.writeFrame(slices.Concat(hBytes[:], p))
-	if err != nil {
-		return 0, err
+	offset := 0
+	for offset < length {
+		left := length - offset
+
+		// Wait for window. Look at closed and receivedRST each time, also
+		// when there is window: Close and an RST wake this goroutine, and
+		// they must stop a Write that has more frames to send. There is no
+		// such check after the last frame: a Write that has sent all of p
+		// did not fail.
+		st.stateLock.Lock()
+		for {
+			if st.closed {
+				st.stateLock.Unlock()
+				return offset, ErrStreamClosed
+			}
+			if st.receivedRST {
+				st.stateLock.Unlock()
+				return offset, ErrStreamReset
+			}
+			if st.sendWindow > 0 {
+				break
+			}
+			st.cond.Wait()
+		}
+		// The frame is as large as the three limits let it be. Take its
+		// bytes from the window here, and write the frame without stateLock.
+		//
+		// The peer controls sendWindow, and the value can be larger than
+		// an int holds where int has 32 bits. Thus the comparison with
+		// sendWindow is in uint32, and only numbers that are not larger
+		// than maxFrameSize change type.
+		minimum := uint32(min(left, maxFrameSize))
+		need := int(min(minimum, st.sendWindow))
+		st.sendWindow -= uint32(need)
+		st.stateLock.Unlock()
+
+		h := header{Type: typeData, StreamID: st.id, Length: uint32(need)}
+		hBytes := h.encode()
+		err := st.session.writeFrame(slices.Concat(hBytes[:], p[offset:offset+need]))
+		if err != nil {
+			return offset, err
+		}
+		offset += need
 	}
 
 	return length, nil
 }
 
 // deliver adds p, which arrived from the peer, to buf and wakes the
-// goroutines that wait in Read.
+// goroutines that wait in Read. useReceiveWindow has taken the bytes of p
+// from the receive window before.
 //
 // The peer must not send data after its FIN. deliver drops such data: Read
 // can have returned io.EOF, and after that it must not return data. Data
 // that arrives after Close or after an RST goes into buf, but Read does not
 // return it.
 func (st *Stream) deliver(p []byte) {
-	st.recvLock.Lock()
-	defer st.recvLock.Unlock()
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
 	if !st.receivedFIN {
 		st.buf.Write(p)
 	}
@@ -387,8 +484,8 @@ func (st *Stream) deliver(p []byte) {
 // receiveFIN records that the peer sends no more data, and wakes the
 // goroutines that wait in Read. A second call changes nothing.
 func (st *Stream) receiveFIN() {
-	st.recvLock.Lock()
-	defer st.recvLock.Unlock()
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
 	st.receivedFIN = true
 
 	st.cond.Broadcast()
@@ -396,12 +493,13 @@ func (st *Stream) receiveFIN() {
 
 // receiveRST records that the peer has ended the stream in the two
 // directions, removes the stream from the session, and wakes the goroutines
-// that wait in Read. It does not lock sendLock: a Write that waits for the
-// connection holds sendLock, and the receive goroutine must not wait for it.
-// Write sees receivedRST the next time that it runs.
+// that wait in Read and a Write that waits for window. It does not lock
+// sendLock: a Write holds sendLock while it waits, and the receive goroutine
+// must not wait for it. A Write that waits for the connection sees
+// receivedRST before its next frame.
 func (st *Stream) receiveRST() {
-	st.recvLock.Lock()
-	defer st.recvLock.Unlock()
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
 	st.receivedRST = true
 
 	st.session.streamsLock.Lock()
@@ -409,6 +507,34 @@ func (st *Stream) receiveRST() {
 	st.session.streamsLock.Unlock()
 
 	st.cond.Broadcast()
+}
+
+// addSendWindow adds n, the Length of a window update from the peer, to
+// sendWindow, and wakes a Write that waits for window. It does not look for
+// an overflow: a peer that makes the number wrap around only stops the data
+// to its own end.
+func (st *Stream) addSendWindow(n uint32) {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+	st.sendWindow += n
+
+	st.cond.Broadcast()
+}
+
+// useReceiveWindow takes n bytes, the size of the payload of a data frame
+// from the peer, from receiveWindow. It returns false and takes nothing if
+// the peer has fewer than n bytes of window: the peer broke the protocol.
+// The receive goroutine calls it when the header of the frame arrives, and
+// reads the payload after that.
+func (st *Stream) useReceiveWindow(n uint32) bool {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	if n > st.receiveWindow {
+		return false
+	}
+	st.receiveWindow -= n
+	return true
 }
 
 // Read copies data from the peer into p and returns the number of bytes. It
@@ -425,31 +551,73 @@ func (st *Stream) receiveRST() {
 // return the data that arrived before and that no Read took. A Read that
 // waits returns the error immediately.
 //
-// More than one goroutine can wait in Read. cond.Wait unlocks recvLock while
-// it waits and locks it again before it returns, so the checks in the loop
-// always run with recvLock held.
+// Read also gives window back to the peer, so that the peer can send more.
+// When the bytes that Read took since the last window update are half of
+// the window or more, Read sends one window update for all of them. Read
+// writes it to the connection after read has released stateLock. If that
+// write fails, Read returns the bytes that it took and the error.
 //
-// If the connection ends while no data is available, Read does not return.
+// After the FIN of the peer Read sends no window update. The peer sends no
+// more data, and it can have closed the connection: a write that fails there
+// would make Read return an error while data is still in buf.
+//
+// If p is empty, Read returns 0 and nil immediately. More than one goroutine
+// can wait in Read. If the connection ends while no data is available, Read
+// does not return.
 func (st *Stream) Read(p []byte) (int, error) {
-	st.recvLock.Lock()
-	defer st.recvLock.Unlock()
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	n, delta, err := st.read(p)
+	if delta > 0 {
+		h := header{Type: typeWindowUpdate, StreamID: st.id, Length: delta}
+		b := h.encode()
+		err = st.session.writeFrame(b[:])
+		if err != nil {
+			return n, err
+		}
+	}
+	return n, err
+}
+
+// read is the part of Read that needs stateLock. It returns the number of
+// bytes that it copied into p. It also returns the number of bytes of window
+// that Read must give to the peer, which is 0 when no window update is due.
+// read adds that number to receiveWindow before it returns, because the peer
+// can send the bytes as soon as it gets the window update. After the FIN of
+// the peer that number is always 0. read makes that decision because
+// receivedFIN needs stateLock, and Read does not hold it.
+//
+// cond.Wait unlocks stateLock while it waits and locks it again before it
+// returns, so the checks in the loop always run with stateLock held.
+func (st *Stream) read(p []byte) (int, uint32, error) {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
 
 	for {
 		if st.closed {
-			return 0, ErrStreamClosed
+			return 0, 0, ErrStreamClosed
 		}
 		if st.receivedRST {
-			return 0, ErrStreamReset
+			return 0, 0, ErrStreamReset
 		}
 		if st.buf.Len() > 0 {
 			written, err := st.buf.Read(p)
 			if err != nil {
-				return 0, err
+				return 0, 0, err
 			}
-			return written, nil
+			st.taken += uint32(written)
+			delta := uint32(0)
+			if st.taken >= maxPayloadSize/2 && !st.receivedFIN {
+				delta = st.taken
+				st.receiveWindow += delta
+				st.taken = 0
+			}
+			return written, delta, nil
 		}
 		if st.receivedFIN {
-			return 0, io.EOF
+			return 0, 0, io.EOF
 		}
 		st.cond.Wait()
 	}
@@ -462,7 +630,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 //
 // A second call does nothing and returns nil. If Write runs in another
 // goroutine at the same time, Write either sends its data before the end or
-// returns ErrWriteClosed.
+// returns ErrWriteClosed. CloseWrite waits for a Write that is in progress,
+// also while that Write waits for window: the FIN is the last frame of the
+// direction.
 //
 // After Close on this end CloseWrite sends nothing and returns
 // ErrStreamClosed. After an RST from the peer it sends nothing and returns
@@ -470,24 +640,29 @@ func (st *Stream) Read(p []byte) (int, error) {
 func (st *Stream) CloseWrite() error {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
-	st.recvLock.Lock()
+	st.stateLock.Lock()
+
 	closed := st.closed
 	receivedRST := st.receivedRST
-	st.recvLock.Unlock()
 
 	if closed {
+		st.stateLock.Unlock()
 		return ErrStreamClosed
 	}
 
 	if receivedRST {
+		st.stateLock.Unlock()
 		return ErrStreamReset
 	}
 
 	if st.sentFIN {
+		st.stateLock.Unlock()
 		return nil
 	}
 
 	st.sentFIN = true
+	st.stateLock.Unlock()
+
 	h := header{Type: typeWindowUpdate, Flags: flagFIN, StreamID: st.id}
 	b := h.encode()
 	return st.session.writeFrame(b[:])
@@ -505,21 +680,23 @@ func (st *Stream) CloseWrite() error {
 // these cases it returns nil. It returns an error if it cannot write to the
 // connection.
 //
-// Close waits for a Write or a CloseWrite of the same stream that is in
-// progress. A goroutine that waits in Read wakes before the RST goes out.
+// Close does not wait until a Write or a CloseWrite of the same stream has
+// finished, and it does not wait for window: it is the call that stops them.
+// A goroutine that waits in Read, or in Write for window, wakes before the
+// RST goes out. The RST goes out after the frame that is on the connection
+// at that time. One frame of a Write or a CloseWrite that is in progress can
+// follow the RST; the peer ignores it.
 func (st *Stream) Close() error {
-	st.sendLock.Lock()
-	defer st.sendLock.Unlock()
-	st.recvLock.Lock()
+	st.stateLock.Lock()
 	receivedFIN := st.receivedFIN
-
+	sentFIN := st.sentFIN
 	if st.closed {
-		st.recvLock.Unlock()
+		st.stateLock.Unlock()
 		return nil
 	}
 
 	if st.receivedRST {
-		st.recvLock.Unlock()
+		st.stateLock.Unlock()
 		return nil
 	}
 
@@ -530,9 +707,9 @@ func (st *Stream) Close() error {
 	st.closed = true
 
 	st.cond.Broadcast()
-	st.recvLock.Unlock()
+	st.stateLock.Unlock()
 
-	if receivedFIN && st.sentFIN {
+	if receivedFIN && sentFIN {
 		return nil
 	}
 

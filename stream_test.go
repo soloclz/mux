@@ -323,7 +323,16 @@ func TestRead(t *testing.T) {
 
 		b := pattern(1, window)
 		p.writeData(1, b)
-		expectData(t, st, b)
+		// Read gives window back to the peer when it has taken enough, so
+		// the peer must read while Read runs.
+		got, _ := collect(p, "Read", start(func() ([]byte, error) {
+			got := make([]byte, len(b))
+			_, err := io.ReadFull(st, got)
+			return got, err
+		}))
+		if !bytes.Equal(got, b) {
+			t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
+		}
 	})
 }
 
