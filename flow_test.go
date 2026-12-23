@@ -381,13 +381,21 @@ func TestSendWindow(t *testing.T) {
 // more.
 func blockedWrite(t *testing.T) (*Stream, *peer, <-chan result[int]) {
 	t.Helper()
+	_, st, p, w := blockedSession(t)
+	return st, p, w
+}
+
+// blockedSession is blockedWrite for a test that also needs the session.
+func blockedSession(t *testing.T) (*Session, *Stream, *peer, <-chan result[int]) {
+	t.Helper()
 	conn, p := newPeer(t)
-	st := openStream(t, Client(conn), p, 1)
+	s := Client(conn)
+	st := openStream(t, s, p, 1)
 	w := startWrite(st, pattern(1, window+3000))
 	p.readData(1, window)
 	p.expectQuiet("the window is empty")
 	waiting(t, "Write", w)
-	return st, p, w
+	return s, st, p, w
 }
 
 // TestWriteWakes checks that a Write that waits for window returns when the

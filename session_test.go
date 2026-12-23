@@ -38,16 +38,45 @@ func ack(id uint32) header {
 	return header{Type: typeWindowUpdate, Flags: flagACK, StreamID: id}
 }
 
-// exclusiveConn records a Write that starts while another Write is in
-// progress. An io.ReadWriteCloser does not promise that this is safe, so a
-// session must not do it.
+// exclusiveConn records two things that an io.ReadWriteCloser does not
+// promise to be safe, so a session must not do them: a Write that starts
+// while another Write is in progress, and a second Close. The documentation
+// of io.Closer says that the behavior of Close after the first call is
+// undefined.
 type exclusiveConn struct {
 	net.Conn
 	writing atomic.Int32
 	overlap atomic.Bool
+	closes  atomic.Int32
+	// closed is true when Close has started. lateWrites is the number of
+	// calls to Write that started after that. A Write that starts at the
+	// same time as Close can be one of them, so only a test in which no
+	// Write starts at that time looks at lateWrites.
+	closed     atomic.Bool
+	lateWrites atomic.Int32
+}
+
+func (c *exclusiveConn) Close() error {
+	c.closes.Add(1)
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+// check fails the test if the session broke one of the two rules. The test
+// calls it when it finishes.
+func (c *exclusiveConn) check(t *testing.T) {
+	if c.overlap.Load() {
+		t.Error("the session called Write on the connection from two goroutines at the same time")
+	}
+	if n := c.closes.Load(); n > 1 {
+		t.Errorf("the session called Close on the connection %d times, want 1 at most", n)
+	}
 }
 
 func (c *exclusiveConn) Write(p []byte) (int, error) {
+	if c.closed.Load() {
+		c.lateWrites.Add(1)
+	}
 	if c.writing.Add(1) > 1 {
 		c.overlap.Store(true)
 	}
@@ -58,17 +87,17 @@ func (c *exclusiveConn) Write(p []byte) (int, error) {
 // newConnPair returns the two ends of an in-memory connection, each for one
 // session. A write on one end returns only when the other end has read the
 // bytes. The test closes both ends when it finishes, and fails if a session
-// called Write on its end from two goroutines at the same time.
+// called Write on its end from two goroutines at the same time or called
+// Close on it more than one time.
 func newConnPair(t *testing.T) (a, b io.ReadWriteCloser) {
 	t.Helper()
 	x, y := net.Pipe()
 	ca, cb := &exclusiveConn{Conn: x}, &exclusiveConn{Conn: y}
 	t.Cleanup(func() {
-		ca.Close()
-		cb.Close()
-		if ca.overlap.Load() || cb.overlap.Load() {
-			t.Error("the session called Write on the connection from two goroutines at the same time")
-		}
+		x.Close()
+		y.Close()
+		ca.check(t)
+		cb.check(t)
 	})
 	return ca, cb
 }
@@ -87,11 +116,9 @@ func newPeer(t *testing.T) (io.ReadWriteCloser, *peer) {
 	x, y := net.Pipe()
 	c := &exclusiveConn{Conn: x}
 	t.Cleanup(func() {
-		c.Close()
+		x.Close()
 		y.Close()
-		if c.overlap.Load() {
-			t.Error("the session called Write on the connection from two goroutines at the same time")
-		}
+		c.check(t)
 	})
 	return c, &peer{t: t, conn: y}
 }

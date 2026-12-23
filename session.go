@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"maps"
 	"slices"
 	"sync"
 )
@@ -37,13 +38,34 @@ var (
 	// sends. If a stream gets a Close and an RST, the one that comes first
 	// sets the error.
 	ErrStreamReset = errors.New("mux: read/write on reset stream")
+
+	// ErrSessionClosed is the error of Open, Accept, Read, Write and
+	// CloseWrite after the session has ended. A stream that ended with Close
+	// or with an RST before that keeps its own error. Close of a stream
+	// returns ErrSessionClosed too when it has an RST to send.
+	ErrSessionClosed = errors.New("mux: session closed")
 )
 
 // Session carries many streams over one connection. Each end of the
 // connection has a Session: one end from Client, the other from Server. Each
 // end can open streams. The methods of a Session are safe to call from more
 // than one goroutine at the same time.
+//
+// A Session ends when the program calls Close, when a read or a write on the
+// connection fails, and when the peer breaks the protocol. The end is the
+// same in each case: the Session closes the connection, each call that waits
+// returns, and after that Open, Accept, and the Read, Write and CloseWrite of
+// its streams return ErrSessionClosed. The Session does not write to the
+// connection after that, and frames that still arrive change no stream. A
+// Session does not start again. To continue, the program makes a new
+// connection and a new Session.
 type Session struct {
+	// once makes the steps in Close run one time only, for any number of
+	// calls to Close and for each cause of the end. Thus the Session calls
+	// Close on conn one time only: io.Closer does not say what a second
+	// Close does.
+	once sync.Once
+
 	// conn is the connection. Only the receive goroutine reads from it.
 	conn io.ReadWriteCloser
 	// isServer is true for a Session from Server. It does not change, so it
@@ -71,6 +93,17 @@ type Session struct {
 	// remove a stream. After that, a frame with its ID is a frame for a
 	// stream that is not known.
 	streams map[uint32]*Stream
+
+	// closedEvent is closed when the session has ended. It is the only
+	// record of the end. A goroutine needs no lock to look at it: a receive
+	// from a closed channel returns immediately, and a select with a default
+	// case does not wait on an open one. Accept waits on it.
+	//
+	// Close closes it with streamsLock held, and Open looks at it with
+	// streamsLock held. Thus Open adds its stream to streams before Close
+	// makes its list of the streams, or Open sees the end and adds no
+	// stream.
+	closedEvent chan struct{}
 }
 
 // Stream is one stream of a Session. It carries bytes in the two directions,
@@ -87,6 +120,8 @@ type Session struct {
 // other streams of the session. Write waits in the same way when the peer
 // does not read.
 //
+// A stream ends with its Session: see Session and ErrSessionClosed.
+//
 // The methods of a Stream are safe to call at the same time from different
 // goroutines.
 type Stream struct {
@@ -97,8 +132,8 @@ type Stream struct {
 	// stateLock protects the fields below it, as far as cond: all the state
 	// of the stream. A goroutine holds it for a short time only. It must not
 	// write to the connection while it holds stateLock, because that write
-	// can wait for the peer. Thus the receive goroutine and Close can always
-	// lock stateLock. A goroutine that holds it can lock streamsLock of the
+	// can wait for the peer. Thus the receive goroutine, Close, and Close of
+	// the session can always lock stateLock. A goroutine that holds it can lock streamsLock of the
 	// session, but not sendLock.
 	stateLock sync.Mutex
 	// buf holds the data that arrived from the peer and that Read has not
@@ -135,7 +170,7 @@ type Stream struct {
 
 	// cond wakes all the goroutines that wait in Read, and a Write that waits
 	// for window. Its lock is stateLock. Each change that such a goroutine
-	// waits for comes with a Broadcast. The goroutines wait for different
+	// waits for comes with a Broadcast, also the end of the session. The goroutines wait for different
 	// things, so each one must look at the state again when it wakes.
 	cond *sync.Cond
 
@@ -149,8 +184,8 @@ type Stream struct {
 }
 
 // Client returns a Session that uses odd stream IDs. The other end of conn
-// must use Server. The Session reads from conn until a read fails or the peer
-// breaks the protocol, and then it closes conn.
+// must use Server. The Session reads from conn until the Session ends, and
+// it closes conn when it ends.
 func Client(conn io.ReadWriteCloser) *Session {
 	s := newSession(conn, false)
 	go s.receive()
@@ -167,13 +202,21 @@ func Server(conn io.ReadWriteCloser) *Session {
 
 // Open starts a new stream and tells the peer about it. It does not wait
 // until the peer accepts the stream. It returns an error if it cannot write
-// to the connection.
+// to the connection. After the session has ended it returns ErrSessionClosed,
+// uses no stream ID and writes nothing.
 //
 // When Open runs in more than one goroutine at the same time, the streams
 // can reach the peer in an order that is different from the order of their
 // IDs.
 func (s *Session) Open() (*Stream, error) {
 	s.streamsLock.Lock()
+
+	select {
+	case <-s.closedEvent:
+		s.streamsLock.Unlock()
+		return nil, ErrSessionClosed
+	default:
+	}
 
 	// An ID is used one time only, also when the write fails.
 	streamID := s.nextStreamID
@@ -199,29 +242,43 @@ func (s *Session) Open() (*Stream, error) {
 // that it is accepted. It returns the streams in the order in which they
 // arrived. It returns an error if it cannot write to the connection.
 //
-// If the connection ends while no stream is in the queue, Accept does not
-// return.
+// When the session ends, each Accept that waits returns ErrSessionClosed.
+// Each later call returns it too, also when streams are in the queue: those
+// streams ended with the session.
 func (s *Session) Accept() (*Stream, error) {
-	stream := <-s.acceptQueue
+	select {
+	case stream := <-s.acceptQueue:
+		// When the two cases are ready, select takes one of them at random.
+		// This check makes the result the same in the two cases.
+		select {
+		case <-s.closedEvent:
+			return nil, ErrSessionClosed
+		default:
+		}
 
-	h := header{Type: typeWindowUpdate, Flags: flagACK, StreamID: stream.id}
-	b := h.encode()
-	err := s.writeFrame(b[:])
-	if err != nil {
-		return nil, err
+		h := header{Type: typeWindowUpdate, Flags: flagACK, StreamID: stream.id}
+		b := h.encode()
+		err := s.writeFrame(b[:])
+		if err != nil {
+			return nil, err
+		}
+		return stream, nil
+	case <-s.closedEvent:
+		return nil, ErrSessionClosed
 	}
-	return stream, nil
 }
 
 // receive reads frames from conn. It queues the streams that the peer opens,
 // gives the payload of each data frame to its stream, and tells a stream when
 // the peer has sent a window update, its FIN or its RST. It never writes to
 // conn and never locks writeLock or the sendLock of a stream, so it always
-// goes back to reading. It returns, and closes conn, when a read fails or
-// when the peer breaks the protocol. If acceptQueue is full, it waits until
-// Accept takes a stream.
+// goes back to reading. It returns when a read fails or when the peer breaks
+// the protocol, and then it ends the session with Close. When Close runs
+// first, the read fails because conn is closed, and receive returns in the
+// same way. If acceptQueue is full, it waits until Accept takes a stream;
+// the end of the session does not stop that wait.
 func (s *Session) receive() {
-	defer s.conn.Close()
+	defer s.Close()
 
 	for {
 		var hBytes [headerSize]byte
@@ -341,10 +398,38 @@ func (s *Session) receive() {
 // go through writeFrame, so the bytes of two frames do not mix. The caller
 // must not hold streamsLock or the stateLock of a stream: writeFrame can wait
 // until the peer reads.
+//
+// If the write fails, writeFrame ends the session and returns the error of
+// the write. A part of the frame can be on the connection, and then the peer
+// cannot find the start of the next frame. The other streams must also learn
+// that the connection is of no use. Close does not lock writeLock, so
+// writeFrame can call it with writeLock held.
+//
+// After the session has ended, writeFrame writes nothing and returns
+// ErrSessionClosed. The session has called Close on conn, and io.WriteCloser
+// does not say what Write does after Close. writeFrame looks at closedEvent
+// two times. The first check is before writeLock: another frame can hold
+// writeLock while it waits for the peer, and a frame that cannot go out must
+// not wait for it. The second check is after writeLock: the session can end
+// while writeFrame waits for the lock. The checks do not stop a write that
+// is in progress when the session ends. That write fails when conn closes.
 func (s *Session) writeFrame(p []byte) error {
+	select {
+	case <-s.closedEvent:
+		return ErrSessionClosed
+	default:
+	}
 	s.writeLock.Lock()
 	defer s.writeLock.Unlock()
+	select {
+	case <-s.closedEvent:
+		return ErrSessionClosed
+	default:
+	}
 	_, err := s.conn.Write(p)
+	if err != nil {
+		s.Close()
+	}
 	return err
 }
 
@@ -360,12 +445,59 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		nextStreamID: nextStreamID,
 		isServer:     isServer,
 		streams:      make(map[uint32]*Stream),
+		closedEvent:  make(chan struct{}),
 	}
 }
 
+// Close ends the session. It closes the connection and sends no frame before
+// that. Each Accept, Read and Write that waits returns, and after that Open,
+// Accept, and the Read, Write and CloseWrite of its streams return
+// ErrSessionClosed. A stream that ended with Close or with an RST before
+// keeps its own error. Read still returns the data that arrived before the
+// end: see Stream.Read.
+//
+// Close always returns nil, and a second call does nothing. Close does not
+// wait for a write that is in progress on the connection: it does not lock
+// writeLock, and that write fails when the connection closes.
+//
+// The session also calls Close: the receive goroutine does when a read fails
+// or the peer breaks the protocol, and writeFrame does when a write fails.
+func (s *Session) Close() error {
+	s.once.Do(func() {
+		// The list of the streams and the close of closedEvent are one step
+		// with streamsLock held, so each stream of Open is in the list or
+		// Open refused it. The list is a copy, because the loop below must
+		// not hold streamsLock.
+		//
+		// This step comes before all the others. A goroutine that the
+		// Broadcasts wake looks at closedEvent, and waits again if it is not
+		// closed. A goroutine that wakes can also call Open immediately, and
+		// Open must see the end.
+		s.streamsLock.Lock()
+		streams := slices.Collect(maps.Values(s.streams))
+		close(s.closedEvent)
+		s.streamsLock.Unlock()
+
+		// The Broadcast needs stateLock. Without it, a Read that has looked
+		// at closedEvent and has not started to wait yet does not get the
+		// Broadcast, and waits with no end.
+		for _, stream := range streams {
+			stream.stateLock.Lock()
+			stream.cond.Broadcast()
+			stream.stateLock.Unlock()
+		}
+
+		// conn.Close comes last: it can take time, and the goroutines that
+		// wait must not wait for it too.
+		s.conn.Close()
+	})
+
+	return nil
+}
+
 // newStream returns a Stream of s that has no data and a full window in each
-// direction. The caller adds it to streams. cond needs the address of stateLock, so the Stream exists before
-// cond gets its value.
+// direction. The caller adds it to streams. cond needs the address of
+// stateLock, so the Stream exists before cond gets its value.
 func newStream(id uint32, s *Session) *Stream {
 	stream := Stream{id: id, session: s, sendWindow: maxPayloadSize, receiveWindow: maxPayloadSize}
 	stream.cond = sync.NewCond(&stream.stateLock)
@@ -382,12 +514,15 @@ func newStream(id uint32, s *Session) *Stream {
 // Write stay together.
 //
 // Write sends nothing and returns an error when the stream cannot send:
-// ErrStreamClosed after Close, ErrStreamReset after an RST from the peer, and
-// ErrWriteClosed after CloseWrite.
+// ErrStreamClosed after Close, ErrStreamReset after an RST from the peer,
+// ErrWriteClosed after CloseWrite, and ErrSessionClosed after the end of the
+// session. When more than one of these applies, Close and the RST come
+// first, then the end of the session, then CloseWrite: a stream that had a
+// CloseWrite has not ended, so it ends with the session.
 //
-// If Close or an RST ends the stream while Write runs, Write sends no more
-// frames, and returns the number of bytes that it sent and the error. A Write
-// that waits for window returns immediately. If the stream ends after Write
+// If Close, an RST or the end of the session ends the stream while Write
+// runs, Write sends no more frames, and returns the number of bytes that it
+// sent and the error. A Write that waits for window returns immediately. If the stream ends after Write
 // has sent all of p, Write returns len(p) and nil. If Write cannot write to
 // the connection, it returns the number of bytes that it sent before and the
 // error.
@@ -406,6 +541,11 @@ func (st *Stream) Write(p []byte) (int, error) {
 	if receivedRST {
 		return 0, ErrStreamReset
 	}
+	select {
+	case <-st.session.closedEvent:
+		return 0, ErrSessionClosed
+	default:
+	}
 	if sentFIN {
 		return 0, ErrWriteClosed
 	}
@@ -419,9 +559,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 	for offset < length {
 		left := length - offset
 
-		// Wait for window. Look at closed and receivedRST each time, also
-		// when there is window: Close and an RST wake this goroutine, and
-		// they must stop a Write that has more frames to send. There is no
+		// Wait for window. Look at closed, receivedRST and closedEvent each
+		// time, also when there is window: Close, an RST and the end of the
+		// session wake this goroutine, and they must stop a Write that has
+		// more frames to send. There is no
 		// such check after the last frame: a Write that has sent all of p
 		// did not fail.
 		st.stateLock.Lock()
@@ -433,6 +574,12 @@ func (st *Stream) Write(p []byte) (int, error) {
 			if st.receivedRST {
 				st.stateLock.Unlock()
 				return offset, ErrStreamReset
+			}
+			select {
+			case <-st.session.closedEvent:
+				st.stateLock.Unlock()
+				return offset, ErrSessionClosed
+			default:
 			}
 			if st.sendWindow > 0 {
 				break
@@ -471,9 +618,22 @@ func (st *Stream) Write(p []byte) (int, error) {
 // can have returned io.EOF, and after that it must not return data. Data
 // that arrives after Close or after an RST goes into buf, but Read does not
 // return it.
+//
+// After the end of the session deliver, receiveFIN and receiveRST change
+// nothing. Read can have returned ErrSessionClosed, and after that it must
+// not return data, io.EOF or a different error. The receive goroutine can
+// still read frames at that time, because Close of the connection can take
+// time. Each of the three looks at closedEvent with stateLock held, as read
+// does. closedEvent only goes from open to closed, so when read has seen the
+// end, each later call of the three sees it too.
 func (st *Stream) deliver(p []byte) {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
+	select {
+	case <-st.session.closedEvent:
+		return
+	default:
+	}
 	if !st.receivedFIN {
 		st.buf.Write(p)
 	}
@@ -482,10 +642,16 @@ func (st *Stream) deliver(p []byte) {
 }
 
 // receiveFIN records that the peer sends no more data, and wakes the
-// goroutines that wait in Read. A second call changes nothing.
+// goroutines that wait in Read. A second call changes nothing. After the end
+// of the session it changes nothing: see deliver.
 func (st *Stream) receiveFIN() {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
+	select {
+	case <-st.session.closedEvent:
+		return
+	default:
+	}
 	st.receivedFIN = true
 
 	st.cond.Broadcast()
@@ -496,10 +662,17 @@ func (st *Stream) receiveFIN() {
 // that wait in Read and a Write that waits for window. It does not lock
 // sendLock: a Write holds sendLock while it waits, and the receive goroutine
 // must not wait for it. A Write that waits for the connection sees
-// receivedRST before its next frame.
+// receivedRST before its next frame. After the end of the session it changes
+// nothing: see deliver.
 func (st *Stream) receiveRST() {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
+	select {
+	case <-st.session.closedEvent:
+		return
+	default:
+	}
+
 	st.receivedRST = true
 
 	st.session.streamsLock.Lock()
@@ -555,15 +728,20 @@ func (st *Stream) useReceiveWindow(n uint32) bool {
 // When the bytes that Read took since the last window update are half of
 // the window or more, Read sends one window update for all of them. Read
 // writes it to the connection after read has released stateLock. If that
-// write fails, Read returns the bytes that it took and the error.
+// write fails, Read returns the bytes that it took and a nil error: the read
+// did not fail, and more data can be in buf. writeFrame has ended the
+// session, so a later Read reports that.
 //
 // After the FIN of the peer Read sends no window update. The peer sends no
-// more data, and it can have closed the connection: a write that fails there
-// would make Read return an error while data is still in buf.
+// more data, so it needs no window, and it can have closed the connection.
+//
+// When the session ends, Read still returns the data that arrived before.
+// After that data it returns io.EOF if the FIN of the peer arrived, because
+// the peer sent all its data, and ErrSessionClosed if not, because data can
+// be missing. A Read that waits returns immediately.
 //
 // If p is empty, Read returns 0 and nil immediately. More than one goroutine
-// can wait in Read. If the connection ends while no data is available, Read
-// does not return.
+// can wait in Read.
 func (st *Stream) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -573,10 +751,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 	if delta > 0 {
 		h := header{Type: typeWindowUpdate, StreamID: st.id, Length: delta}
 		b := h.encode()
-		err = st.session.writeFrame(b[:])
-		if err != nil {
-			return n, err
-		}
+		st.session.writeFrame(b[:])
 	}
 	return n, err
 }
@@ -619,6 +794,14 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 		if st.receivedFIN {
 			return 0, 0, io.EOF
 		}
+		// The end of the session comes after the data and the FIN. A peer
+		// that has sent all its data and its FIN can close the connection
+		// immediately, and that stream ended in the usual way.
+		select {
+		case <-st.session.closedEvent:
+			return 0, 0, ErrSessionClosed
+		default:
+		}
 		st.cond.Wait()
 	}
 }
@@ -636,7 +819,10 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 //
 // After Close on this end CloseWrite sends nothing and returns
 // ErrStreamClosed. After an RST from the peer it sends nothing and returns
-// ErrStreamReset.
+// ErrStreamReset. After the end of the session it sends nothing and returns
+// ErrSessionClosed, also on a stream that had a CloseWrite before: if that
+// CloseWrite could not write the FIN, nil would tell the caller that the
+// peer got it.
 func (st *Stream) CloseWrite() error {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
@@ -653,6 +839,13 @@ func (st *Stream) CloseWrite() error {
 	if receivedRST {
 		st.stateLock.Unlock()
 		return ErrStreamReset
+	}
+
+	select {
+	case <-st.session.closedEvent:
+		st.stateLock.Unlock()
+		return ErrSessionClosed
+	default:
 	}
 
 	if st.sentFIN {
@@ -678,7 +871,8 @@ func (st *Stream) CloseWrite() error {
 // fail. It sends nothing when the peer has nothing to learn: the two
 // directions ended with FIN, the peer sent an RST, or Close ran before. In
 // these cases it returns nil. It returns an error if it cannot write to the
-// connection.
+// connection. After the end of the session there is no connection for the
+// RST: Close sends nothing and returns ErrSessionClosed.
 //
 // Close does not wait until a Write or a CloseWrite of the same stream has
 // finished, and it does not wait for window: it is the call that stops them.
