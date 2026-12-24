@@ -10,7 +10,8 @@ import (
 )
 
 // acceptBacklog is the number of streams that the peer can open before Accept
-// takes them. The session refuses a stream above that number.
+// takes them. The session refuses a stream above that number. Open uses the
+// same number as the limit for the peer: see openSlots.
 const acceptBacklog = 256
 
 // repliesBacklog is the number of replies that can wait in repliesQueue. When
@@ -96,13 +97,23 @@ type Session struct {
 	// ends.
 	repliesQueue chan [headerSize]byte
 
+	// openSlots counts the streams from Open that the peer has not answered.
+	// The answer is ACK when the peer accepts a stream, or RST when it
+	// refuses it. Until then the stream uses a place in the accept queue of
+	// the peer, which this end cannot see. Open puts one element in and waits
+	// while openSlots is full; the answer takes one element out. Thus Open
+	// does not send more streams than the peer has places for, if the peer
+	// has the same acceptBacklog. The elements have no value; only their
+	// number is important.
+	openSlots chan struct{}
+
 	// writeLock lets only one Write to conn run at a time. Only writeFrame
 	// locks it. The receive goroutine must not lock writeLock: a Write can
 	// wait until the peer reads, and then the session would stop reading
 	// while the peer waits in the same way.
 	writeLock sync.Mutex
 
-	// streamsLock protects the two fields below it. No goroutine holds it
+	// streamsLock protects the three fields below it. No goroutine holds it
 	// while it waits, so the receive goroutine can lock it. A goroutine that
 	// holds it must not lock a lock of a stream: Close and receiveRST lock
 	// in the opposite order.
@@ -114,6 +125,13 @@ type Session struct {
 	// remove a stream. After that, a frame with its ID is a frame for a
 	// stream that is not known.
 	streams map[uint32]*Stream
+
+	// unanswered holds the IDs of the streams from Open that the peer has not
+	// answered. Each ID in it has one element in openSlots, and the two leave
+	// together, so a second answer for the same stream changes nothing. This
+	// is not a field of Stream: Close removes a stream from streams before
+	// the peer has answered it, and the answer must still find the ID.
+	unanswered map[uint32]bool
 
 	// closedEvent is closed when the session has ended. It is the only
 	// record of the end. A goroutine needs no lock to look at it: a receive
@@ -154,8 +172,8 @@ type Stream struct {
 	// of the stream. A goroutine holds it for a short time only. It must not
 	// write to the connection while it holds stateLock, because that write
 	// can wait for the peer. Thus the receive goroutine, Close, and Close of
-	// the session can always lock stateLock. A goroutine that holds it can lock streamsLock of the
-	// session, but not sendLock.
+	// the session can always lock stateLock. A goroutine that holds it can
+	// lock streamsLock of the session, but not sendLock.
 	stateLock sync.Mutex
 	// buf holds the data that arrived from the peer and that Read has not
 	// taken yet.
@@ -231,12 +249,26 @@ func Server(conn io.ReadWriteCloser) *Session {
 // cannot write to the connection. After the session has ended it returns
 // ErrSessionClosed, uses no stream ID and writes nothing.
 //
+// At most 256 streams from Open can be without an answer of the peer. Then
+// Open waits until the peer accepts or refuses one of them, or until the
+// session ends. Close of a stream is not an answer: the peer still holds the
+// stream for its Accept. Thus the peer must answer each stream, also one that
+// got a Close before; a Session does. With a peer that does not, 256 such
+// streams make Open wait until the session ends.
+//
 // When Open runs in more than one goroutine at the same time, the streams
 // can reach the peer in an order that is different from the order of their
 // IDs.
 func (s *Session) Open() (*Stream, error) {
-	s.streamsLock.Lock()
+	select {
+	case s.openSlots <- struct{}{}:
+	case <-s.closedEvent:
+		return nil, ErrSessionClosed
+	}
 
+	// Look at closedEvent again: the session can end after the select above,
+	// and that select takes one case at random when the two are ready.
+	s.streamsLock.Lock()
 	select {
 	case <-s.closedEvent:
 		s.streamsLock.Unlock()
@@ -252,11 +284,12 @@ func (s *Session) Open() (*Stream, error) {
 	b := h.encode()
 	stream := newStream(streamID, s)
 
-	// The stream goes into the map before the SYN goes out: the peer can
-	// send data immediately after it reads the SYN.
+	// The stream goes into the two maps before the SYN goes out: the peer can
+	// send data and its answer immediately after it reads the SYN, before
+	// writeFrame returns.
 	s.streams[h.StreamID] = stream
+	s.unanswered[h.StreamID] = true
 	s.streamsLock.Unlock()
-
 	err := s.writeFrame(b[:])
 	if err != nil {
 		return nil, err
@@ -267,6 +300,10 @@ func (s *Session) Open() (*Stream, error) {
 // Accept waits for the next stream that the peer opened and tells the peer
 // that it is accepted. It returns the streams in the order in which they
 // arrived. It returns an error if it cannot write to the connection.
+//
+// Accept also returns a stream that the peer has ended with RST in the
+// meantime. It tells the peer about that stream too, because the Open of the
+// peer counts the answers.
 //
 // At most 256 streams wait for Accept. The session refuses the streams that
 // the peer opens above that number. The other streams of the session continue.
@@ -343,6 +380,19 @@ func (s *Session) receive() {
 		// the frame breaks the protocol.
 		if h.StreamID == 0 {
 			return
+		}
+
+		// ACK and RST are the answer of the peer to a stream from Open. The
+		// first one gives the slot of the stream back. The stream does not
+		// have to be in streams: Close can have removed it. The receive from
+		// openSlots does not wait, because the ID was in unanswered.
+		if h.Flags&(flagACK|flagRST) != 0 {
+			s.streamsLock.Lock()
+			if s.unanswered[h.StreamID] {
+				delete(s.unanswered, h.StreamID)
+				<-s.openSlots
+			}
+			s.streamsLock.Unlock()
 		}
 
 		// The peer sets Length. On a data frame it is the size of the
@@ -525,10 +575,12 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 	return &Session{
 		acceptQueue:  make(chan *Stream, acceptBacklog),
 		repliesQueue: make(chan [headerSize]byte, repliesBacklog),
+		openSlots:    make(chan struct{}, acceptBacklog),
 		conn:         conn,
 		nextStreamID: nextStreamID,
 		isServer:     isServer,
 		streams:      make(map[uint32]*Stream),
+		unanswered:   make(map[uint32]bool),
 		closedEvent:  make(chan struct{}),
 	}
 }
@@ -637,10 +689,10 @@ func newStream(id uint32, s *Session) *Stream {
 //
 // If Close, an RST or the end of the session ends the stream while Write
 // runs, Write sends no more frames, and returns the number of bytes that it
-// sent and the error. A Write that waits for window returns immediately. If the stream ends after Write
-// has sent all of p, Write returns len(p) and nil. If Write cannot write to
-// the connection, it returns the number of bytes that it sent before and the
-// error.
+// sent and the error. A Write that waits for window returns immediately. If
+// the stream ends after Write has sent all of p, Write returns len(p) and
+// nil. If Write cannot write to the connection, it returns the number of
+// bytes that it sent before and the error.
 func (st *Stream) Write(p []byte) (int, error) {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
@@ -677,9 +729,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 		// Wait for window. Look at closed, receivedRST and closedEvent each
 		// time, also when there is window: Close, an RST and the end of the
 		// session wake this goroutine, and they must stop a Write that has
-		// more frames to send. There is no
-		// such check after the last frame: a Write that has sent all of p
-		// did not fail.
+		// more frames to send. There is no such check after the last frame:
+		// a Write that has sent all of p did not fail.
 		st.stateLock.Lock()
 		for {
 			if st.closed {

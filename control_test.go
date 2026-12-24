@@ -579,34 +579,3 @@ func busyGoroutines() []string {
 	}
 	return busy
 }
-
-// TestBacklogPair connects two sessions. The client opens more streams than
-// the server holds for Accept. The streams that the server refused end with
-// ErrStreamReset on the client; the others work.
-func TestBacklogPair(t *testing.T) {
-	const extra = 5
-	a, b := newConnPair(t)
-	client, server := Client(a), Server(b)
-
-	var opened []*Stream
-	for range acceptBacklog + extra {
-		opened = append(opened, awaitStream(t, "Open", start(client.Open)))
-	}
-	for _, st := range opened[acceptBacklog:] {
-		expectErr(t, "Read on a stream that the server refused", startRead(st, 16), ErrStreamReset)
-	}
-
-	var accepted []*Stream
-	for range acceptBacklog {
-		accepted = append(accepted, awaitStream(t, "Accept", start(server.Accept)))
-	}
-	for _, i := range []int{0, acceptBacklog - 1} {
-		writeAll(t, opened[i], []byte("hello"))
-		expectData(t, accepted[i], []byte("hello"))
-	}
-
-	// The queue has room again.
-	x, y := streamPair(t, client, server)
-	writeAll(t, x, []byte("again"))
-	expectData(t, y, []byte("again"))
-}
