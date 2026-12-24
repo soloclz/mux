@@ -436,8 +436,8 @@ func TestOtherFrames(t *testing.T) {
 		{"accept of stream 1", ackStream1},
 		// The peer lets this side send 196572 more bytes on stream 1.
 		{"window update", [headerSize]byte{0, 1, 0, 0, 0, 0, 0, 1, 0, 0x02, 0xff, 0xdc}},
-		// On a ping, SYN marks a request. It opens no stream.
-		{"ping", [headerSize]byte{0, 2, 0, 1, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78}},
+		// The session sends no ping, so it ignores a reply. TestPing has the
+		// ping that asks for a reply.
 		{"ping reply", [headerSize]byte{0, 2, 0, 2, 0, 0, 0, 0, 0x12, 0x34, 0x56, 0x78}},
 	}
 	for _, f := range frames {
