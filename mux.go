@@ -1,0 +1,60 @@
+// Package mux implements the yamux protocol, which carries many streams over
+// one connection.
+package mux
+
+import "errors"
+
+// acceptBacklog is the number of streams that the peer can open before Accept
+// takes them. The session refuses a stream above that number. Open uses the
+// same number as the limit for the peer: see openSlots.
+const acceptBacklog = 256
+
+// repliesBacklog is the number of frames that can wait in sendQueue. When
+// the queue is full and one more frame must go out, the session ends: without
+// a limit, a peer that sends frames and does not read the replies could use
+// all the memory. A peer that reads can also fill the queue, if it sends pings
+// or opens too many streams faster than the replies go out.
+const repliesBacklog = 64
+
+// maxPayloadSize is the window of a stream in each direction when the stream
+// opens: the yamux specification gives 256 KiB. It is also the largest
+// payload that a data frame from the peer can have, because no frame can be
+// larger than a full window. A frame with a larger payload breaks the
+// protocol.
+const maxPayloadSize = 256 * 1024
+
+// maxFrameSize is the largest payload that Write puts in one data frame.
+// While a frame goes out, no other stream can write to the connection, so a
+// small frame lets the other streams send sooner. It is the size of the
+// buffer of io.Copy: one Write of a relay is one frame. It is no limit for
+// the frames of the peer.
+const maxFrameSize = 32 * 1024
+
+var (
+	// ErrWriteClosed is the error of a Write on a stream after CloseWrite.
+	ErrWriteClosed = errors.New("mux: write on closed stream")
+	// ErrStreamClosed is the error of Read, Write and CloseWrite on a stream
+	// that this end has ended with Close.
+	ErrStreamClosed = errors.New("mux: read/write on closed stream")
+	// ErrStreamReset is the error of Read, Write and CloseWrite on a stream
+	// that the peer has ended with RST. The peer sends RST for a Close, and
+	// to refuse a stream when too many streams wait for its Accept. If a
+	// stream gets a Close and an RST, the one that comes first sets the
+	// error.
+	ErrStreamReset = errors.New("mux: read/write on reset stream")
+
+	// ErrSessionClosed is the error of Open, Accept, Read, Write and
+	// CloseWrite after the session has ended. A stream that ended with Close
+	// or with an RST before that keeps its own error. Close of a stream
+	// returns ErrSessionClosed too when it has an RST to send.
+	ErrSessionClosed = errors.New("mux: session closed")
+	// ErrStreamsExhausted is the error of Open when the session has used all
+	// its stream IDs. The streams that are open continue. To open more
+	// streams, the program makes a new Session.
+	ErrStreamsExhausted = errors.New("mux: streams exhausted")
+	// ErrGoAway is the error of Open after the peer has said that it accepts
+	// no new streams. The streams that are open continue, and the peer can
+	// still open streams. To open more streams, the program makes a new
+	// Session.
+	ErrGoAway = errors.New("mux: go away")
+)

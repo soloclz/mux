@@ -1,5 +1,3 @@
-// Package mux implements the yamux protocol, which carries many streams over
-// one connection.
 package mux
 
 import (
