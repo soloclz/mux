@@ -7,7 +7,7 @@ import (
 	"log"
 	"net"
 
-	"github.com/soloclz/httptun/mux"
+	"github.com/soloclz/mux"
 )
 
 // The client sends a request on a stream and reads the reply. CloseWrite tells

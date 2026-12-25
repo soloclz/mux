@@ -1,0 +1,13 @@
+# Test binaries and profiles
+*.test
+*.prof
+
+# OS
+.DS_Store
+
+# Agent instruction files, kept local
+CLAUDE.md
+AGENTS.md
+
+# Editor settings, kept local
+/.vscode/

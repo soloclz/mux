@@ -7,7 +7,7 @@ import (
 	"net"
 	"sync"
 
-	"github.com/soloclz/httptun/mux"
+	"github.com/soloclz/mux"
 )
 
 // Three streams use one connection at the same time. A stream that waits does
