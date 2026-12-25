@@ -244,7 +244,7 @@ func TestOpenContinues(t *testing.T) {
 		p.sync()
 		s.streamsLock.Lock()
 		defer s.streamsLock.Unlock()
-		if n := len(s.unanswered); n != 0 {
+		if n := len(s.unansweredOpens); n != 0 {
 			t.Fatalf("the session keeps %d entries for streams without an answer, want 0", n)
 		}
 	})

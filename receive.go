@@ -17,10 +17,10 @@ import "io"
 // returns in the same way.
 func (s *Session) receive() {
 	defer s.Close()
-	pr := payloadReader{r: s.conn, unansweredPings: &s.unansweredPings}
+	ar := activityReader{r: s.conn, unansweredPings: &s.unansweredPings}
 
 	for {
-		h, err := readHeader(&pr)
+		h, err := readHeader(&ar)
 		if err != nil {
 			return
 		}
@@ -31,7 +31,7 @@ func (s *Session) receive() {
 		case typePing:
 			err = s.receivePing(h)
 		default:
-			err = s.receiveStreamFrame(&pr, h)
+			err = s.receiveStreamFrame(&ar, h)
 		}
 
 		if err != nil {
@@ -61,7 +61,7 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 	// payload. Do the check before the stream opens and before the
 	// allocation. On a window update Length is not a size, so it has no
 	// limit here.
-	if h.Type == typeData && h.Length > maxPayloadSize {
+	if h.Type == typeData && h.Length > windowSize {
 		return errProtocol
 	}
 
@@ -127,24 +127,24 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 
 // receiveGoAway handles a GoAway frame: the peer accepts no new streams. Length
 // is the reason. With code 0 the open streams continue, and Open returns
-// ErrGoAway from now on. Each other code, also one that the specification does
-// not have, reports an error, and the session ends. The flags and the stream ID
-// have no meaning. The peer can send more than one GoAway, and a second close
-// of goAwayEvent would panic.
+// ErrGoAway until the session ends. Each other code, also one that the
+// specification does not have, reports an error, and the session ends. The
+// flags and the stream ID have no meaning. The peer can send more than one
+// GoAway, and a second close of goAwayEvent would panic.
 func (s *Session) receiveGoAway(h header) error {
 	if h.Length != 0 {
 		return errPeerError
 	}
-	s.goAwayEventOnce.Do(func() {
+	s.goAwayOnce.Do(func() {
 		close(s.goAwayEvent)
 	})
 	return nil
 }
 
 // receivePing handles a ping. SYN asks for a reply; it opens no stream. A ping
-// without SYN is a reply to a ping of this end: payloadReader has recorded that
-// something arrived, and there is nothing more to do. The stream ID of a ping
-// has no meaning.
+// without SYN is a reply to a ping of this end: activityReader has recorded
+// that something arrived, and there is nothing more to do. The stream ID of a
+// ping has no meaning.
 func (s *Session) receivePing(h header) error {
 	if h.Flags&flagSYN != 0 {
 		if !s.replyPing(h.Length) {
@@ -157,13 +157,14 @@ func (s *Session) receivePing(h header) error {
 // receiveAnswer handles an ACK or an RST: the two are the answer of the peer to
 // a stream from Open. The first answer for a stream gives its slot back. The
 // stream does not have to be in streams, because Close can have removed it. The
-// receive from openSlots does not wait, because the ID was in unanswered.
+// receive from openSlots does not wait, because the ID was in
+// unansweredOpens.
 func (s *Session) receiveAnswer(h header) {
 	s.streamsLock.Lock()
 	defer s.streamsLock.Unlock()
 
-	if s.unanswered[h.StreamID] {
-		delete(s.unanswered, h.StreamID)
+	if s.unansweredOpens[h.StreamID] {
+		delete(s.unansweredOpens, h.StreamID)
 		<-s.openSlots
 	}
 }
@@ -197,7 +198,7 @@ func (s *Session) receiveSYN(h header) error {
 	case s.acceptQueue <- stream:
 		s.streams[h.StreamID] = stream
 	default:
-		if !s.replyRST(h.StreamID) {
+		if !s.refuseStream(h.StreamID) {
 			return errSendQueueFull
 		}
 	}

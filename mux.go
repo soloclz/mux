@@ -9,26 +9,26 @@ import "errors"
 // same number as the limit for the peer: see openSlots.
 const acceptBacklog = 256
 
-// repliesBacklog is the number of frames that can wait in sendQueue. When
+// sendBacklog is the number of frames that can wait in sendQueue. When
 // the queue is full and one more frame must go out, the session ends: without
 // a limit, a peer that sends frames and does not read the replies could use
 // all the memory. A peer that reads can also fill the queue, if it sends pings
 // or opens too many streams faster than the replies go out.
-const repliesBacklog = 64
+const sendBacklog = 64
 
-// maxPayloadSize is the window of a stream in each direction when the stream
+// windowSize is the window of a stream in each direction when the stream
 // opens: the yamux specification gives 256 KiB. It is also the largest
 // payload that a data frame from the peer can have, because no frame can be
 // larger than a full window. A frame with a larger payload breaks the
 // protocol.
-const maxPayloadSize = 256 * 1024
+const windowSize = 256 * 1024
 
-// maxFrameSize is the largest payload that Write puts in one data frame.
+// maxSendPayload is the largest payload that Write puts in one data frame.
 // While a frame goes out, no other stream can write to the connection, so a
 // small frame lets the other streams send sooner. It is the size of the
-// buffer of io.Copy: one Write of a relay is one frame. It is no limit for
-// the frames of the peer.
-const maxFrameSize = 32 * 1024
+// buffer of io.Copy: one Write of a relay is one frame. The header is not part
+// of it, and it is no limit for the frames of the peer.
+const maxSendPayload = 32 * 1024
 
 var (
 	// ErrWriteClosed is the error of a Write on a stream after CloseWrite.

@@ -48,11 +48,12 @@ type Stream struct {
 	// sentFIN is true after CloseWrite. It stays true.
 	sentFIN bool
 
-	// err is nil until the stream ends in the two directions. Then it is the
-	// error that the methods return: ErrStreamClosed after Close on this end,
-	// or ErrStreamReset after an RST from the peer. The one that comes first
-	// sets it, and after that it does not change. The end of the session is
-	// not in err: isEnded of the session tells that.
+	// err is nil until Close on this end or an RST from the peer ends the
+	// stream. Then it is the error that the methods return: ErrStreamClosed or
+	// ErrStreamReset. The one that comes first sets it, and after that it does
+	// not change. Two other ends are not in err: when each end has sent its
+	// FIN, sentFIN and receivedFIN tell that, and when the session ends,
+	// isEnded of the session tells that.
 	err error
 
 	// sendWindow is the number of bytes that Write can send before it must
@@ -90,7 +91,7 @@ type Stream struct {
 // direction. The caller adds it to streams. cond needs the address of
 // stateLock, so the Stream exists before cond gets its value.
 func newStream(id uint32, s *Session) *Stream {
-	stream := Stream{id: id, session: s, sendWindow: maxPayloadSize, receiveWindow: maxPayloadSize}
+	stream := Stream{id: id, session: s, sendWindow: windowSize, receiveWindow: windowSize}
 	stream.cond = sync.NewCond(&stream.stateLock)
 	return &stream
 }
@@ -177,18 +178,18 @@ func (st *Stream) Write(p []byte) (int, error) {
 		// The peer controls sendWindow, and the value can be larger than
 		// an int holds where int has 32 bits. Thus the comparison with
 		// sendWindow is in uint32, and only numbers that are not larger
-		// than maxFrameSize change type.
-		minimum := uint32(min(left, maxFrameSize))
-		need := int(min(minimum, st.sendWindow))
-		st.sendWindow -= uint32(need)
+		// than maxSendPayload change type.
+		limit := uint32(min(left, maxSendPayload))
+		size := int(min(limit, st.sendWindow))
+		st.sendWindow -= uint32(size)
 		st.stateLock.Unlock()
 
-		h := header{Type: typeData, StreamID: st.id, Length: uint32(need)}
-		err := st.session.writeFrame(h, p[offset:offset+need])
+		h := header{Type: typeData, StreamID: st.id, Length: uint32(size)}
+		err := st.session.writeFrame(h, p[offset:offset+size])
 		if err != nil {
 			return offset, err
 		}
-		offset += need
+		offset += size
 	}
 
 	return length, nil
@@ -258,7 +259,9 @@ func (st *Stream) receiveFIN() {
 // session, and wakes the goroutines that wait in Read and a Write that waits
 // for window. It does not lock sendLock: a Write holds sendLock while it
 // waits, and the receive goroutine must not wait for it. A Write that waits
-// for the connection sees err before its next frame.
+// for the connection still sends the frame that it has taken window for, and
+// sees err after that. The peer ignores the frame, because it does not know
+// the stream any more.
 //
 // After Close it changes nothing: the first of the two sets err, and Close has
 // done the other steps. After the end of the session it changes nothing: see
@@ -400,18 +403,18 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 		}
 
 		if st.buf.Len() > 0 {
-			written, err := st.buf.Read(p)
+			n, err := st.buf.Read(p)
 			if err != nil {
 				return 0, 0, err
 			}
-			st.taken += uint32(written)
+			st.taken += uint32(n)
 			delta := uint32(0)
-			if st.taken >= maxPayloadSize/2 && !st.receivedFIN {
+			if st.taken >= windowSize/2 && !st.receivedFIN {
 				delta = st.taken
 				st.receiveWindow += delta
 				st.taken = 0
 			}
-			return written, delta, nil
+			return n, delta, nil
 		}
 		if st.receivedFIN {
 			return 0, 0, io.EOF

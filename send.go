@@ -43,7 +43,7 @@ func (s *Session) writeFrame(h header, p []byte) error {
 	return err
 }
 
-// enqueue puts h in sendQueue and does not wait. handleReplies writes it. It
+// enqueue puts h in sendQueue and does not wait. writeQueued writes it. It
 // returns false if the queue is full, and then the caller must end the
 // session. To drop the frame and continue is not possible: the peer would wait
 // for the reply to its ping, or use a stream that this end does not have.
@@ -56,17 +56,17 @@ func (s *Session) enqueue(h header) bool {
 	}
 }
 
-// handleReplies writes the frames in sendQueue to conn, in order, until the
+// writeQueued writes the frames in sendQueue to conn, in order, until the
 // session ends. It is a goroutine of its own because a write can wait until
 // the peer reads. The select has no default case: the goroutine must wait when
 // it has nothing to do.
 //
 // The two cases can be ready at the same time, and then select takes one at
 // random. A reply after the end of the session does no harm, because
-// writeFrame does not write it. handleReplies does not look at the error of
+// writeFrame does not write it. writeQueued does not look at the error of
 // writeFrame: a write that fails ends the session, and that closes
 // closedEvent.
-func (s *Session) handleReplies() {
+func (s *Session) writeQueued() {
 	for {
 		select {
 		case <-s.closedEvent:
@@ -86,9 +86,9 @@ func (s *Session) replyPing(length uint32) bool {
 	return s.enqueue(h)
 }
 
-// replyRST queues an RST for a stream that the session refuses. The result is
-// that of enqueue.
-func (s *Session) replyRST(id uint32) bool {
+// refuseStream queues an RST for a stream from the peer that the session does
+// not accept. The result is that of enqueue.
+func (s *Session) refuseStream(id uint32) bool {
 	h := header{Type: typeWindowUpdate, Flags: flagRST, StreamID: id}
 	return s.enqueue(h)
 }

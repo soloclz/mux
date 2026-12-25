@@ -29,17 +29,17 @@ import (
 // and frames that still arrive change no stream. A Session does not start
 // again. To continue, the program makes a new connection and a new Session.
 type Session struct {
-	// closeEventOnce makes the steps in Close run one time only, for any
+	// closeOnce makes the steps in Close run one time only, for any
 	// number of calls to Close and for each cause of the end. Thus the Session
 	// calls Close on conn one time only: io.Closer does not say what a second
 	// Close does.
-	closeEventOnce sync.Once
+	closeOnce sync.Once
 
-	// goAwayEventOnce closes goAwayEvent one time only. The peer can send more
+	// goAwayOnce closes goAwayEvent one time only. The peer can send more
 	// than one go away, and a second close of a channel is a panic. It is not
-	// closeEventOnce, because a sync.Once runs only the first function that it
+	// closeOnce, because a sync.Once runs only the first function that it
 	// gets.
-	goAwayEventOnce sync.Once
+	goAwayOnce sync.Once
 
 	// conn is the connection. Only the receive goroutine reads from it.
 	conn io.ReadWriteCloser
@@ -51,10 +51,10 @@ type Session struct {
 	// goroutine finds the stream for a frame.
 	acceptQueue chan *Stream
 
-	// sendQueue holds the pings from sendPing and the frames that the
+	// sendQueue holds the pings from keepAlive and the frames that the
 	// receive goroutine wants to send: the replies to pings, and the RSTs for
 	// streams that the session refuses. The receive goroutine must not write
-	// to conn, so it puts them here, and handleReplies writes them. No
+	// to conn, so it puts them here, and writeQueued writes them. No
 	// goroutine closes sendQueue, because the receive goroutine can still
 	// send to it when the session ends.
 	sendQueue chan header
@@ -90,16 +90,17 @@ type Session struct {
 	// stream that is not known.
 	streams map[uint32]*Stream
 
-	// unanswered holds the IDs of the streams from Open that the peer has not
-	// answered. Each ID in it has one element in openSlots, and the two leave
-	// together, so a second answer for the same stream changes nothing. This
-	// is not a field of Stream: Close removes a stream from streams before
-	// the peer has answered it, and the answer must still find the ID.
-	unanswered map[uint32]bool
+	// unansweredOpens holds the IDs of the streams from Open that the peer
+	// has not answered. Each ID in it has one element in openSlots, and the
+	// two leave together, so a second answer for the same stream changes
+	// nothing. This is not a field of Stream: Close removes a stream from
+	// streams before the peer has answered it, and the answer must still find
+	// the ID.
+	unansweredOpens map[uint32]bool
 
 	// closedEvent is closed when the session has ended. It is the only
 	// record of the end. isEnded looks at it and does not wait. Open, Accept,
-	// handleReplies and sendPing wait on it, together with other channels.
+	// writeQueued and keepAlive wait on it, together with other channels.
 	//
 	// Close closes it with streamsLock held, and Open looks at it with
 	// streamsLock held. Thus Open adds its stream to streams before Close
@@ -112,8 +113,8 @@ type Session struct {
 	// openSlots, because no answer of the peer is of use after that.
 	goAwayEvent chan struct{}
 
-	// unansweredPings is the number of pings that sendPing has sent since the
-	// last data from the peer. sendPing increases it, and payloadReader sets
+	// unansweredPings is the number of pings that keepAlive has sent since
+	// the last data from the peer. keepAlive increases it, and activityReader sets
 	// it to 0. It is an atomic value and needs no lock: no goroutine waits for
 	// it, and no other field must agree with it.
 	unansweredPings atomic.Int32
@@ -126,8 +127,8 @@ type Session struct {
 func Client(conn io.ReadWriteCloser) *Session {
 	s := newSession(conn, false)
 	go s.receive()
-	go s.handleReplies()
-	go s.sendPing()
+	go s.writeQueued()
+	go s.keepAlive()
 	return s
 }
 
@@ -136,8 +137,8 @@ func Client(conn io.ReadWriteCloser) *Session {
 func Server(conn io.ReadWriteCloser) *Session {
 	s := newSession(conn, true)
 	go s.receive()
-	go s.handleReplies()
-	go s.sendPing()
+	go s.writeQueued()
+	go s.keepAlive()
 	return s
 }
 
@@ -148,16 +149,16 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		nextStreamID = 2
 	}
 	return &Session{
-		acceptQueue:  make(chan *Stream, acceptBacklog),
-		sendQueue:    make(chan header, repliesBacklog),
-		openSlots:    make(chan struct{}, acceptBacklog),
-		conn:         conn,
-		nextStreamID: nextStreamID,
-		isServer:     isServer,
-		streams:      make(map[uint32]*Stream),
-		unanswered:   make(map[uint32]bool),
-		closedEvent:  make(chan struct{}),
-		goAwayEvent:  make(chan struct{}),
+		acceptQueue:     make(chan *Stream, acceptBacklog),
+		sendQueue:       make(chan header, sendBacklog),
+		openSlots:       make(chan struct{}, acceptBacklog),
+		conn:            conn,
+		nextStreamID:    nextStreamID,
+		isServer:        isServer,
+		streams:         make(map[uint32]*Stream),
+		unansweredOpens: make(map[uint32]bool),
+		closedEvent:     make(chan struct{}),
+		goAwayEvent:     make(chan struct{}),
 	}
 }
 
@@ -239,7 +240,7 @@ func (s *Session) Open() (*Stream, error) {
 	// send data and its answer immediately after it reads the SYN, before
 	// writeFrame returns.
 	s.streams[h.StreamID] = stream
-	s.unanswered[h.StreamID] = true
+	s.unansweredOpens[h.StreamID] = true
 	s.streamsLock.Unlock()
 	err := s.writeFrame(h, nil)
 	if err != nil {
@@ -294,10 +295,10 @@ func (s *Session) Accept() (*Stream, error) {
 // writeLock, and that write fails when the connection closes.
 //
 // The session also calls Close: the receive goroutine does when a read fails,
-// the peer breaks the protocol or sendQueue is full, sendPing does when
+// the peer breaks the protocol or sendQueue is full, keepAlive does when
 // the peer does not answer, and writeFrame does when a write fails.
 func (s *Session) Close() error {
-	s.closeEventOnce.Do(func() {
+	s.closeOnce.Do(func() {
 		// The list of the streams and the close of closedEvent are one step
 		// with streamsLock held, so each stream of Open is in the list or
 		// Open refused it. The list is a copy, because the loop below must
@@ -326,9 +327,16 @@ func (s *Session) Close() error {
 }
 
 // isEnded returns true when the session has ended. It does not wait, and it
-// needs no lock. Open and the methods of a Stream call it with a lock held,
-// because the state must not change between the check and the step after it. A
-// goroutine that must wait for the end receives from closedEvent.
+// needs no lock. After true it always returns true. After false the session can
+// end at any time: only a goroutine that holds streamsLock stops Close before
+// it closes closedEvent, and Open uses that.
+//
+// The methods of a Stream call it with stateLock held for a different reason.
+// Close wakes each stream with its stateLock held, after it has closed
+// closedEvent. Thus a goroutine that gets false and then waits on cond does not
+// miss the Broadcast.
+//
+// A goroutine that must wait for the end receives from closedEvent.
 func (s *Session) isEnded() bool {
 	select {
 	case <-s.closedEvent:
