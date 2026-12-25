@@ -6,8 +6,6 @@ import (
 	"io"
 	"testing"
 	"time"
-
-	"github.com/soloclz/httptun/relay"
 )
 
 // Frame headers that end a stream in the two directions at once, as
@@ -818,14 +816,13 @@ func TestAbort(t *testing.T) {
 	})
 }
 
-// TestRelayAbort runs a tunnel as cmd/httptun builds it, with a session in
-// the middle:
+// TestRelayAbort runs a TCP tunnel with a session in the middle:
 //
-//	app <-TCP-> Relay <-stream-> [client session ... server session] <-stream-> Relay <-TCP-> target
+//	app <-TCP-> relay <-stream-> [client session ... server session] <-stream-> relay <-TCP-> target
 //
 // The target sends data without end, and the app closes its connection after
 // it has read a part. The target must see its connection end soon: the Close
-// of the stream on the side of the app reaches the Relay on the side of the
+// of the stream on the side of the app reaches the relay on the side of the
 // target as a failed Read or Write. Without the RST, the target sends into
 // the tunnel until the session ends.
 func TestRelayAbort(t *testing.T) {
@@ -836,7 +833,7 @@ func TestRelayAbort(t *testing.T) {
 	targetSide, target := tcpPair(t)
 
 	run := func(p, q io.ReadWriteCloser) <-chan result[struct{}] {
-		return start(func() (struct{}, error) { return struct{}{}, relay.Relay(p, q) })
+		return start(func() (struct{}, error) { return struct{}{}, relay(p, q) })
 	}
 	near := run(appSide, x)
 	far := run(y, targetSide)
@@ -873,7 +870,7 @@ func TestRelayAbort(t *testing.T) {
 		select {
 		case <-r:
 		case <-time.After(wait):
-			t.Fatalf("Relay on the side of the %s did not return within %v", name, wait)
+			t.Fatalf("relay on the side of the %s did not return within %v", name, wait)
 		}
 	}
 }

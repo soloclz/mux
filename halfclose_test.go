@@ -7,8 +7,6 @@ import (
 	"net"
 	"testing"
 	"time"
-
-	"github.com/soloclz/httptun/relay"
 )
 
 // Frame headers that end one direction of a stream, as hashicorp/yamux and
@@ -500,17 +498,16 @@ func tcpPair(t *testing.T) (dialed, accepted *net.TCPConn) {
 	return d.(*net.TCPConn), a.(*net.TCPConn)
 }
 
-// TestRelayHalfClose runs a tunnel as cmd/httptun builds it, with a session
-// in the middle:
+// TestRelayHalfClose runs a TCP tunnel with a session in the middle:
 //
-//	app <-TCP-> Relay <-stream-> [client session ... server session] <-stream-> Relay <-TCP-> target
+//	app <-TCP-> relay <-stream-> [client session ... server session] <-stream-> relay <-TCP-> target
 //
 // The app sends a request and closes its write side. The target reads up to
 // io.EOF and only then sends the reply. The app must get all of the reply.
-// Without CloseWrite on the stream, Relay closes the stream when the request
-// ends, and the reply is lost. Each Relay calls Close on its stream when the
+// Without CloseWrite on the stream, relay closes the stream when the request
+// ends, and the reply is lost. Each relay calls Close on its stream when the
 // two directions have ended: that Close must not send an RST, which can
-// arrive before the other Relay has read all of the reply.
+// arrive before the other relay has read all of the reply.
 func TestRelayHalfClose(t *testing.T) {
 	conns := []struct {
 		name string
@@ -534,7 +531,7 @@ func TestRelayHalfClose(t *testing.T) {
 			target.SetDeadline(deadline)
 
 			run := func(p, q io.ReadWriteCloser) <-chan result[struct{}] {
-				return start(func() (struct{}, error) { return struct{}{}, relay.Relay(p, q) })
+				return start(func() (struct{}, error) { return struct{}{}, relay(p, q) })
 			}
 			near := run(appSide, x)
 			far := run(y, targetSide)
@@ -570,8 +567,8 @@ func TestRelayHalfClose(t *testing.T) {
 				t.Fatalf("the app got %d bytes, want the %d bytes of the reply", len(got), len(reply))
 			}
 
-			await(t, "Relay on the side of the app", near)
-			await(t, "Relay on the side of the target", far)
+			await(t, "relay on the side of the app", near)
+			await(t, "relay on the side of the target", far)
 		})
 	}
 }

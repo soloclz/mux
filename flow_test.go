@@ -8,8 +8,6 @@ import (
 	"os"
 	"testing"
 	"time"
-
-	"github.com/soloclz/httptun/relay"
 )
 
 // frameMax is the largest payload that Write puts in one data frame.
@@ -975,7 +973,7 @@ func TestRelayLarge(t *testing.T) {
 			target.SetDeadline(deadline)
 
 			run := func(p, q io.ReadWriteCloser) <-chan result[struct{}] {
-				return start(func() (struct{}, error) { return struct{}{}, relay.Relay(p, q) })
+				return start(func() (struct{}, error) { return struct{}{}, relay(p, q) })
 			}
 			near := run(appSide, x)
 			far := run(y, targetSide)
@@ -1011,8 +1009,8 @@ func TestRelayLarge(t *testing.T) {
 			}
 			await(t, "the target sends the reply", answered)
 
-			await(t, "Relay on the side of the app", near)
-			await(t, "Relay on the side of the target", far)
+			await(t, "relay on the side of the app", near)
+			await(t, "relay on the side of the target", far)
 		})
 	}
 }

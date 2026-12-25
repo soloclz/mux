@@ -11,8 +11,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/soloclz/httptun/relay"
 )
 
 // closeSession calls s.Close. It fails the test if Close does not return in
@@ -1058,13 +1056,12 @@ func TestSessionPair(t *testing.T) {
 	})
 }
 
-// TestRelaySessionEnds runs a tunnel as cmd/httptun builds it, with a session
-// in the middle:
+// TestRelaySessionEnds runs a TCP tunnel with a session in the middle:
 //
-//	app <-TCP-> Relay <-stream-> [client session ... server session] <-stream-> Relay <-TCP-> target
+//	app <-TCP-> relay <-stream-> [client session ... server session] <-stream-> relay <-TCP-> target
 //
 // The target sends data without end. Then the connection between the two
-// sessions ends. The two Relays must return and close the connections of the
+// sessions ends. The two relays must return and close the connections of the
 // app and of the target: without that, each of them holds a connection to a
 // tunnel that is gone.
 func TestRelaySessionEnds(t *testing.T) {
@@ -1085,7 +1082,7 @@ func TestRelaySessionEnds(t *testing.T) {
 			targetSide, target := tcpPair(t)
 
 			run := func(p, q io.ReadWriteCloser) <-chan result[struct{}] {
-				return start(func() (struct{}, error) { return struct{}{}, relay.Relay(p, q) })
+				return start(func() (struct{}, error) { return struct{}{}, relay(p, q) })
 			}
 			near := run(appSide, x)
 			far := run(y, targetSide)
@@ -1126,7 +1123,7 @@ func TestRelaySessionEnds(t *testing.T) {
 				select {
 				case <-r:
 				case <-time.After(wait):
-					t.Fatalf("Relay on the side of the %s did not return within %v", name, wait)
+					t.Fatalf("relay on the side of the %s did not return within %v", name, wait)
 				}
 			}
 		})
