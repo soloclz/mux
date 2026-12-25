@@ -224,7 +224,7 @@ func TestPingFrames(t *testing.T) {
 		{"stream ID that is not 0", header{Type: typePing, Flags: flagSYN, StreamID: 3, Length: 5}, true},
 		{"FIN only", header{Type: typePing, Flags: flagFIN, Length: 5}, false},
 		// SYN asks for a reply on a ping only.
-		{"go away with SYN", header{Type: typeGoAway, Flags: flagSYN, Length: 5}, false},
+		{"go away with SYN", header{Type: typeGoAway, Flags: flagSYN}, false},
 	}
 	for _, f := range frames {
 		t.Run(f.name, func(t *testing.T) {

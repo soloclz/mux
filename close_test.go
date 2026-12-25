@@ -865,3 +865,120 @@ func TestRelayAbort(t *testing.T) {
 		}
 	}
 }
+
+// bufferSize returns the number of bytes of memory that st holds for data
+// that no Read took. Like streamCount it reads a field, because no frame and
+// no method shows the number.
+func bufferSize(st *Stream) int {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+	return st.buf.Cap()
+}
+
+// TestBufferReleased checks that a stream holds no memory for data after
+// Close or an RST. No Read returns that data any more, but the program can
+// keep the Stream for a long time, and a stream in the accept queue stays
+// there until Accept takes it. A peer could fill 256 such streams with 256
+// KiB each.
+func TestBufferReleased(t *testing.T) {
+	const size = 100_000
+	// fill makes the peer send data that no Read takes.
+	fill := func(t *testing.T, st *Stream, p *peer) {
+		t.Helper()
+		p.writeData(st.id, make([]byte, size))
+		p.sync()
+		if got := bufferSize(st); got < size {
+			t.Fatalf("the stream holds %d bytes of memory for %d bytes of data", got, size)
+		}
+	}
+	expectReleased := func(t *testing.T, st *Stream) {
+		t.Helper()
+		if got := bufferSize(st); got != 0 {
+			t.Fatalf("the stream still holds %d bytes of memory, want 0", got)
+		}
+	}
+	// closeAndRead calls Close on st. The peer reads the RST.
+	closeAndRead := func(t *testing.T, st *Stream, p *peer) {
+		t.Helper()
+		c := startClose(st)
+		p.expectFrame(rst(st.id))
+		await(t, "Close", c)
+	}
+
+	t.Run("Close", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+		fill(t, st, p)
+
+		closeAndRead(t, st, p)
+		expectReleased(t, st)
+	})
+	t.Run("Close after the two directions ended", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+		fill(t, st, p)
+		cw := startCloseWrite(st)
+		p.expect(finStream1)
+		await(t, "CloseWrite", cw)
+		p.write(fin(1))
+		p.sync()
+
+		await(t, "Close", startClose(st))
+		expectReleased(t, st)
+	})
+	t.Run("RST", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+		fill(t, st, p)
+
+		p.write(rst(1))
+		p.sync()
+		expectReleased(t, st)
+	})
+	t.Run("RST while the stream waits for Accept", func(t *testing.T) {
+		conn, p := newPeer(t)
+		s := Client(conn)
+		p.write(syn(2))
+		p.writeData(2, make([]byte, size))
+		p.write(rst(2))
+		p.sync()
+
+		accept := start(s.Accept)
+		p.expectFrame(ack(2))
+		expectReleased(t, awaitStream(t, "Accept", accept))
+	})
+	// The payload arrives after the RST in the same frame has ended the
+	// stream.
+	t.Run("RST on a data frame", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+
+		p.writeFrame(header{Type: typeData, Flags: flagRST, StreamID: 1, Length: size}, make([]byte, size))
+		p.sync()
+		expectReleased(t, st)
+	})
+	// The first write returns when the session has read the header and one
+	// byte of the payload, so the session has already found the stream for
+	// the frame when Close runs.
+	t.Run("Close while a payload arrives", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+
+		b := header{Type: typeData, StreamID: 1, Length: size}.encode()
+		p.writeBytes(append(b[:], 0))
+		closeAndRead(t, st, p)
+		p.writeBytes(make([]byte, size-1))
+		p.sync()
+		expectReleased(t, st)
+	})
+	// Data that Read can still return stays.
+	t.Run("FIN of the peer", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+
+		p.writeData(1, []byte("hello"))
+		p.write(fin(1))
+		p.sync()
+		expectAll(t, st, []byte("hello"))
+	})
+}
