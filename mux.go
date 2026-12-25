@@ -1,5 +1,31 @@
-// Package mux implements the yamux protocol, which carries many streams over
-// one connection.
+// Package mux carries many streams over one connection. It implements the yamux
+// protocol: https://github.com/hashicorp/yamux/blob/master/spec.md.
+//
+// The connection can be any [io.ReadWriteCloser], for example a TCP connection,
+// a TLS connection or a WebSocket. One end makes a [Session] with [Client], and
+// the other end with [Server]. After that the two ends are equal: each one
+// starts streams with [Session.Open] and gets the streams of the other end from
+// [Session.Accept].
+//
+// A [Stream] is also an io.ReadWriteCloser. [Stream.CloseWrite] ends one
+// direction: a program can send a request, tell the peer that the request is
+// complete, and read the reply until io.EOF. [Stream.Close] ends the two
+// directions, and each stream must get a Close.
+//
+// # Terms
+//
+// The peer is the other end of the connection. FIN is the message of
+// CloseWrite: no more data comes in this direction. RST is the message of
+// Close: the stream has ended, and data can be missing. The window of a stream
+// is the number of bytes that one end can send before the other end reads.
+//
+// # Memory
+//
+// The peer can make a Session hold at most 256 KiB of data for each stream. The
+// number of streams that wait for Accept has a limit, but the number of streams
+// that the program has accepted does not. A program that does not trust the
+// peer must count its open streams, and stop its calls to Accept or close
+// streams when there are too many.
 package mux
 
 import "errors"

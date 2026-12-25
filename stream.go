@@ -22,6 +22,11 @@ import (
 //
 // A stream ends with its Session: see Session and ErrSessionClosed.
 //
+// A Stream is not a net.Conn: it has no deadlines. Close stops a Read that
+// waits, and a Write that waits for window. A Write that waits for the
+// connection returns when the connection takes its frame, or when the session
+// ends.
+//
 // The methods of a Stream are safe to call at the same time from different
 // goroutines.
 type Stream struct {
@@ -224,9 +229,9 @@ func (st *Stream) writeErrLocked() error {
 // nothing. Read can have returned ErrSessionClosed, and after that it must
 // not return data, io.EOF or a different error. The receive goroutine can
 // still read frames at that time, because Close of the connection can take
-// time. Each of the three looks at closedEvent with stateLock held, as read
-// does. closedEvent only goes from open to closed, so when read has seen the
-// end, each later call of the three sees it too.
+// time. Each of the three calls isEnded with stateLock held, as read does. The
+// end of a session is final, so when read has seen the end, each later call of
+// the three sees it too.
 func (st *Stream) deliver(p []byte) {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
@@ -352,16 +357,10 @@ func (st *Stream) receiveData(r io.Reader, length uint32) error {
 // return the data that arrived before and that no Read took. A Read that
 // waits returns the error immediately.
 //
-// Read also gives window back to the peer, so that the peer can send more.
-// When the bytes that Read took since the last window update are half of
-// the window or more, Read sends one window update for all of them. Read
-// writes it to the connection after read has released stateLock. If that
-// write fails, Read returns the bytes that it took and a nil error: the read
-// did not fail, and more data can be in buf. writeFrame has ended the
-// session, so a later Read reports that.
-//
-// After the FIN of the peer Read sends no window update. The peer sends no
-// more data, so it needs no window, and it can have closed the connection.
+// Read also tells the peer that it can send more. It writes that to the
+// connection each time the program has read half of a window, so Read can wait
+// for the connection. If that write fails, the session ends. This Read still
+// returns its bytes and a nil error, and a later Read returns the error.
 //
 // When the session ends, Read still returns the data that arrived before.
 // After that data it returns io.EOF if the FIN of the peer arrived, because
@@ -376,6 +375,11 @@ func (st *Stream) Read(p []byte) (int, error) {
 	}
 
 	n, delta, err := st.read(p)
+
+	// The write is here and not in read, because read holds stateLock and a
+	// write can wait for the peer. Read does not return the error of the
+	// write: the bytes in p are good, and more data can be in buf. writeFrame
+	// has ended the session, so read reports that when buf is empty.
 	if delta > 0 {
 		h := header{Type: typeWindowUpdate, StreamID: st.id, Length: delta}
 		st.session.writeFrame(h, nil)
@@ -387,9 +391,13 @@ func (st *Stream) Read(p []byte) (int, error) {
 // bytes that it copied into p. It also returns the number of bytes of window
 // that Read must give to the peer, which is 0 when no window update is due.
 // read adds that number to receiveWindow before it returns, because the peer
-// can send the bytes as soon as it gets the window update. After the FIN of
-// the peer that number is always 0. read makes that decision because
-// receivedFIN needs stateLock, and Read does not hold it.
+// can send the bytes as soon as it gets the window update.
+//
+// One window update for half of a window or more costs less than one for each
+// Read. After the FIN of the peer the number is always 0. The peer sends no
+// more data, so it needs no window, and it can have closed the connection: a
+// write that fails would end the session while buf still has data. read makes
+// that decision because receivedFIN needs stateLock.
 //
 // cond.Wait unlocks stateLock while it waits and locks it again before it
 // returns, so the checks in the loop always run with stateLock held.

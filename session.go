@@ -114,9 +114,9 @@ type Session struct {
 	goAwayEvent chan struct{}
 
 	// unansweredPings is the number of pings that keepAlive has sent since
-	// the last data from the peer. keepAlive increases it, and activityReader sets
-	// it to 0. It is an atomic value and needs no lock: no goroutine waits for
-	// it, and no other field must agree with it.
+	// the last data from the peer. keepAlive increases it, and activityReader
+	// sets it to 0. It is an atomic value and needs no lock: no goroutine
+	// waits for it, and no other field must agree with it.
 	unansweredPings atomic.Int32
 }
 
@@ -283,21 +283,24 @@ func (s *Session) Accept() (*Stream, error) {
 	}
 }
 
-// Close ends the session. It closes the connection and sends no frame before
-// that, also not the replies that wait. Each Accept, Read and Write that
-// waits returns, and after that Open, Accept, and the Read, Write and
-// CloseWrite of its streams return ErrSessionClosed. A stream that ended with
-// Close or with an RST before keeps its own error. Read still returns the
-// data that arrived before the end: see Stream.Read.
+// Close ends the session and closes the connection. It does not wait until the
+// streams are complete, and it tells the peer nothing before it closes the
+// connection. A program that wants the data of its streams to arrive must wait
+// for that before it calls Close.
 //
-// Close always returns nil, and a second call does nothing. Close does not
-// wait for a write that is in progress on the connection: it does not lock
-// writeLock, and that write fails when the connection closes.
+// Each Open, Accept, Read and Write that waits returns. After that Open,
+// Accept, and the Read, Write and CloseWrite of the streams return
+// ErrSessionClosed. A stream that ended with Close or with an RST before keeps
+// its own error. Read still returns the data that arrived before the end: see
+// Stream.Read.
 //
-// The session also calls Close: the receive goroutine does when a read fails,
-// the peer breaks the protocol or sendQueue is full, keepAlive does when
-// the peer does not answer, and writeFrame does when a write fails.
+// Close always returns nil, and a second call does nothing. A write that is in
+// progress on the connection fails.
 func (s *Session) Close() error {
+	// The session also calls Close: receive does when a read fails, the peer
+	// breaks the protocol or sendQueue is full, keepAlive does when the peer
+	// does not answer, and writeFrame does when a write fails. writeFrame holds
+	// writeLock at that time, so Close must not lock it.
 	s.closeOnce.Do(func() {
 		// The list of the streams and the close of closedEvent are one step
 		// with streamsLock held, so each stream of Open is in the list or
@@ -305,8 +308,8 @@ func (s *Session) Close() error {
 		// not hold streamsLock.
 		//
 		// This step comes before all the others. A goroutine that the
-		// Broadcasts wake looks at closedEvent, and waits again if it is not
-		// closed. A goroutine that wakes can also call Open immediately, and
+		// Broadcasts wake calls isEnded, and waits again if the result is
+		// false. A goroutine that wakes can also call Open immediately, and
 		// Open must see the end.
 		s.streamsLock.Lock()
 		streams := slices.Collect(maps.Values(s.streams))

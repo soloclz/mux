@@ -17,8 +17,8 @@ import "slices"
 //
 // After the session has ended, writeFrame writes nothing and returns
 // ErrSessionClosed. The session has called Close on conn, and io.WriteCloser
-// does not say what Write does after Close. writeFrame looks at closedEvent
-// two times. The first check is before writeLock: another frame can hold
+// does not say what Write does after Close. writeFrame calls isEnded two
+// times. The first check is before writeLock: another frame can hold
 // writeLock while it waits for the peer, and a frame that cannot go out must
 // not wait for it. The second check is after writeLock: the session can end
 // while writeFrame waits for the lock. The checks do not stop a write that
