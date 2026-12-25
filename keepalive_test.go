@@ -302,6 +302,24 @@ func TestKeepAliveAnyFrame(t *testing.T) {
 		time.Sleep(3*keepAliveInterval + time.Second)
 		expectErr(t, "Read", read, ErrSessionClosed)
 	})
+	// The session does not know stream 1, so it reads the payload and drops
+	// it. The bytes show the same.
+	bubble(t, "one frame that arrives slowly, for a stream that is not known", func(t *testing.T) {
+		conn, p := newPeer(t)
+		s := Server(conn)
+		go io.Copy(io.Discard, p.conn)
+
+		p.write(header{Type: typeData, StreamID: 1, Length: 10})
+		for range 10 {
+			time.Sleep(keepAliveInterval * 3 / 4)
+			expectAlive(t, s)
+			p.writeBytes([]byte("x"))
+		}
+		p.write(syn(1))
+		st := awaitStream(t, "Accept", start(s.Accept))
+		p.writeData(1, []byte("hello"))
+		expectData(t, st, []byte("hello"))
+	})
 }
 
 // TestKeepAlivePair checks two sessions that nobody uses for one hour.

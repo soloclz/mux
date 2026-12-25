@@ -297,8 +297,7 @@ func (st *Stream) addSendWindow(n uint32) {
 // useReceiveWindow takes n bytes, the size of the payload of a data frame
 // from the peer, from receiveWindow. It returns false and takes nothing if
 // the peer has fewer than n bytes of window: the peer broke the protocol.
-// The receive goroutine calls it when the header of the frame arrives, and
-// reads the payload after that.
+// receiveData calls it before it reads the payload.
 func (st *Stream) useReceiveWindow(n uint32) bool {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
@@ -308,6 +307,32 @@ func (st *Stream) useReceiveWindow(n uint32) bool {
 	}
 	st.receiveWindow -= n
 	return true
+}
+
+// receiveData handles the payload of a data frame from the peer. length is the
+// size of the payload, and r continues with its first byte. An error ends the
+// session: the peer sent more than the window, or the read failed.
+//
+// The check of the window is before the read. The session must not allocate
+// memory or wait for a payload that the peer had no right to send.
+//
+// receiveData does not hold stateLock while it reads. The payload can take a
+// long time to arrive, and Read, Write and Close of the stream lock stateLock.
+// Thus the stream can end during the read, and then deliver drops the payload.
+func (st *Stream) receiveData(r io.Reader, length uint32) error {
+	if !st.useReceiveWindow(length) {
+		return errProtocol
+	}
+
+	buf := make([]byte, length)
+	_, err := io.ReadFull(r, buf)
+	if err != nil {
+		return err
+	}
+
+	st.deliver(buf)
+
+	return nil
 }
 
 // Read copies data from the peer into p and returns the number of bytes. It

@@ -57,4 +57,16 @@ var (
 	// still open streams. To open more streams, the program makes a new
 	// Session.
 	ErrGoAway = errors.New("mux: go away")
+
+	// The errors below tell why the receive goroutine ends the session. The
+	// program does not get them: after the end it gets ErrSessionClosed.
+
+	// errProtocol means that the peer sent a frame that the protocol does not
+	// permit.
+	errProtocol = errors.New("mux: protocol error")
+	// errSendQueueFull means that the peer asks for replies faster than it
+	// reads them.
+	errSendQueueFull = errors.New("mux: send queue full")
+	// errPeerError means that the peer sent a GoAway with a code that is not 0.
+	errPeerError = errors.New("mux: peer reported an error")
 )

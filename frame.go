@@ -3,6 +3,7 @@ package mux
 import (
 	"encoding/binary"
 	"errors"
+	"io"
 )
 
 // headerSize is the size of a frame header in bytes. Every frame starts with a
@@ -91,4 +92,15 @@ func decodeHeader(b [headerSize]byte) (header, error) {
 	h.Length = binary.BigEndian.Uint32(b[8:12])
 
 	return h, nil
+}
+
+// readHeader reads the 12 bytes of one header from r and decodes them. The
+// error is that of the read or that of decodeHeader.
+func readHeader(r io.Reader) (header, error) {
+	var hBytes [headerSize]byte
+	_, err := io.ReadFull(r, hBytes[:])
+	if err != nil {
+		return header{}, err
+	}
+	return decodeHeader(hBytes)
 }
