@@ -3,7 +3,6 @@ package mux
 import (
 	"bytes"
 	"io"
-	"slices"
 	"sync"
 )
 
@@ -46,15 +45,15 @@ type Stream struct {
 	// data goes into buf after that.
 	receivedFIN bool
 
-	// closed is true after Close on this end, if the peer did not send RST
-	// before that. It stays true.
-	closed bool
-
-	// receivedRST is true when the peer has sent RST. It stays true.
-	receivedRST bool
-
 	// sentFIN is true after CloseWrite. It stays true.
 	sentFIN bool
+
+	// err is nil until the stream ends in the two directions. Then it is the
+	// error that the methods return: ErrStreamClosed after Close on this end,
+	// or ErrStreamReset after an RST from the peer. The one that comes first
+	// sets it, and after that it does not change. The end of the session is
+	// not in err: isEnded of the session tells that.
+	err error
 
 	// sendWindow is the number of bytes that Write can send before it must
 	// wait. Write decreases it, and a window update from the peer increases
@@ -96,6 +95,16 @@ func newStream(id uint32, s *Session) *Stream {
 	return &stream
 }
 
+// wake wakes the goroutines that wait on cond. The caller must not hold
+// stateLock. The lock is necessary: a goroutine that has looked at the state
+// and has not started to wait yet holds it, and without the lock it would miss
+// the Broadcast and wait with no end.
+func (st *Stream) wake() {
+	st.stateLock.Lock()
+	st.cond.Broadcast()
+	st.stateLock.Unlock()
+}
+
 // Write sends p to the peer. It returns when all of p is written to the
 // connection; it does not wait until the peer reads the data. It divides p
 // into data frames of at most 32 KiB. If p is empty, Write sends nothing.
@@ -123,21 +132,14 @@ func (st *Stream) Write(p []byte) (int, error) {
 	defer st.sendLock.Unlock()
 
 	st.stateLock.Lock()
-	closed := st.closed
-	receivedRST := st.receivedRST
+	err := st.writeErrLocked()
 	sentFIN := st.sentFIN
 	st.stateLock.Unlock()
-	if closed {
-		return 0, ErrStreamClosed
+
+	if err != nil {
+		return 0, err
 	}
-	if receivedRST {
-		return 0, ErrStreamReset
-	}
-	select {
-	case <-st.session.closedEvent:
-		return 0, ErrSessionClosed
-	default:
-	}
+
 	if sentFIN {
 		return 0, ErrWriteClosed
 	}
@@ -151,27 +153,19 @@ func (st *Stream) Write(p []byte) (int, error) {
 	for offset < length {
 		left := length - offset
 
-		// Wait for window. Look at closed, receivedRST and closedEvent each
-		// time, also when there is window: Close, an RST and the end of the
-		// session wake this goroutine, and they must stop a Write that has
-		// more frames to send. There is no such check after the last frame:
-		// a Write that has sent all of p did not fail.
+		// Wait for window. Call writeErrLocked each time, also when there is
+		// window: Close, an RST and the end of the session wake this
+		// goroutine, and they must stop a Write that has more frames to
+		// send. There is no such check after the last frame: a Write that
+		// has sent all of p did not fail.
 		st.stateLock.Lock()
 		for {
-			if st.closed {
+			err := st.writeErrLocked()
+			if err != nil {
 				st.stateLock.Unlock()
-				return offset, ErrStreamClosed
+				return offset, err
 			}
-			if st.receivedRST {
-				st.stateLock.Unlock()
-				return offset, ErrStreamReset
-			}
-			select {
-			case <-st.session.closedEvent:
-				st.stateLock.Unlock()
-				return offset, ErrSessionClosed
-			default:
-			}
+
 			if st.sendWindow > 0 {
 				break
 			}
@@ -190,8 +184,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 		st.stateLock.Unlock()
 
 		h := header{Type: typeData, StreamID: st.id, Length: uint32(need)}
-		hBytes := h.encode()
-		err := st.session.writeFrame(slices.Concat(hBytes[:], p[offset:offset+need]))
+		err := st.session.writeFrame(h, p[offset:offset+need])
 		if err != nil {
 			return offset, err
 		}
@@ -199,6 +192,21 @@ func (st *Stream) Write(p []byte) (int, error) {
 	}
 
 	return length, nil
+}
+
+// writeErrLocked returns the error that stops Write and CloseWrite, or nil. The
+// error of the stream comes before the end of the session. sentFIN is not a
+// part of it, because after CloseWrite the two methods do different things.
+// Read does not use it: it returns data and io.EOF before it looks at the
+// session. The caller must hold stateLock.
+func (st *Stream) writeErrLocked() error {
+	if st.err != nil {
+		return st.err
+	}
+	if st.session.isEnded() {
+		return ErrSessionClosed
+	}
+	return nil
 }
 
 // deliver adds p, which arrived from the peer, to buf and wakes the
@@ -221,12 +229,10 @@ func (st *Stream) Write(p []byte) (int, error) {
 func (st *Stream) deliver(p []byte) {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
-	select {
-	case <-st.session.closedEvent:
+	if st.session.isEnded() {
 		return
-	default:
 	}
-	if !st.receivedFIN && !st.closed && !st.receivedRST {
+	if !st.receivedFIN && st.err == nil {
 		st.buf.Write(p)
 	}
 
@@ -239,10 +245,8 @@ func (st *Stream) deliver(p []byte) {
 func (st *Stream) receiveFIN() {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
-	select {
-	case <-st.session.closedEvent:
+	if st.session.isEnded() {
 		return
-	default:
 	}
 	st.receivedFIN = true
 
@@ -254,23 +258,26 @@ func (st *Stream) receiveFIN() {
 // session, and wakes the goroutines that wait in Read and a Write that waits
 // for window. It does not lock sendLock: a Write holds sendLock while it
 // waits, and the receive goroutine must not wait for it. A Write that waits
-// for the connection sees receivedRST before its next frame. After the end of
-// the session it changes nothing: see deliver.
+// for the connection sees err before its next frame.
+//
+// After Close it changes nothing: the first of the two sets err, and Close has
+// done the other steps. After the end of the session it changes nothing: see
+// deliver.
 func (st *Stream) receiveRST() {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
-	select {
-	case <-st.session.closedEvent:
+	if st.session.isEnded() {
 		return
-	default:
 	}
 
-	st.receivedRST = true
+	if st.err != nil {
+		return
+	}
+
+	st.err = ErrStreamReset
 	st.buf = bytes.Buffer{}
 
-	st.session.streamsLock.Lock()
-	delete(st.session.streams, st.id)
-	st.session.streamsLock.Unlock()
+	st.session.deleteStream(st.id)
 
 	st.cond.Broadcast()
 }
@@ -343,8 +350,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 	n, delta, err := st.read(p)
 	if delta > 0 {
 		h := header{Type: typeWindowUpdate, StreamID: st.id, Length: delta}
-		b := h.encode()
-		st.session.writeFrame(b[:])
+		st.session.writeFrame(h, nil)
 	}
 	return n, err
 }
@@ -364,12 +370,10 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 	defer st.stateLock.Unlock()
 
 	for {
-		if st.closed {
-			return 0, 0, ErrStreamClosed
+		if st.err != nil {
+			return 0, 0, st.err
 		}
-		if st.receivedRST {
-			return 0, 0, ErrStreamReset
-		}
+
 		if st.buf.Len() > 0 {
 			written, err := st.buf.Read(p)
 			if err != nil {
@@ -390,10 +394,8 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 		// The end of the session comes after the data and the FIN. A peer
 		// that has sent all its data and its FIN can close the connection
 		// immediately, and that stream ended in the usual way.
-		select {
-		case <-st.session.closedEvent:
+		if st.session.isEnded() {
 			return 0, 0, ErrSessionClosed
-		default:
 		}
 		st.cond.Wait()
 	}
@@ -420,25 +422,10 @@ func (st *Stream) CloseWrite() error {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
 	st.stateLock.Lock()
-
-	closed := st.closed
-	receivedRST := st.receivedRST
-
-	if closed {
+	err := st.writeErrLocked()
+	if err != nil {
 		st.stateLock.Unlock()
-		return ErrStreamClosed
-	}
-
-	if receivedRST {
-		st.stateLock.Unlock()
-		return ErrStreamReset
-	}
-
-	select {
-	case <-st.session.closedEvent:
-		st.stateLock.Unlock()
-		return ErrSessionClosed
-	default:
+		return err
 	}
 
 	if st.sentFIN {
@@ -450,8 +437,7 @@ func (st *Stream) CloseWrite() error {
 	st.stateLock.Unlock()
 
 	h := header{Type: typeWindowUpdate, Flags: flagFIN, StreamID: st.id}
-	b := h.encode()
-	return st.session.writeFrame(b[:])
+	return st.session.writeFrame(h, nil)
 }
 
 // Close ends the stream in the two directions. After it, Read, Write and
@@ -478,21 +464,14 @@ func (st *Stream) Close() error {
 	receivedFIN := st.receivedFIN
 	sentFIN := st.sentFIN
 	st.buf = bytes.Buffer{}
-	if st.closed {
+	if st.err != nil {
 		st.stateLock.Unlock()
 		return nil
 	}
 
-	if st.receivedRST {
-		st.stateLock.Unlock()
-		return nil
-	}
+	st.session.deleteStream(st.id)
 
-	st.session.streamsLock.Lock()
-	delete(st.session.streams, st.id)
-	st.session.streamsLock.Unlock()
-
-	st.closed = true
+	st.err = ErrStreamClosed
 
 	st.cond.Broadcast()
 	st.stateLock.Unlock()
@@ -502,6 +481,5 @@ func (st *Stream) Close() error {
 	}
 
 	h := header{Type: typeWindowUpdate, Flags: flagRST, StreamID: st.id}
-	b := h.encode()
-	return st.session.writeFrame(b[:])
+	return st.session.writeFrame(h, nil)
 }

@@ -311,6 +311,18 @@ func TestAfterClose(t *testing.T) {
 
 		expectErr(t, "Read after Close", startRead(st, 16), ErrStreamClosed)
 	})
+	// The receive goroutine can find the stream for an RST just before Close
+	// removes it, and handle the RST after Close. The first one sets the
+	// error. The moment between the two is too short to hit from the
+	// connection, so the test takes the place of the receive goroutine.
+	t.Run("an RST that is handled after Close", func(t *testing.T) {
+		_, st, _ := closed(t)
+		st.receiveRST()
+
+		expectErr(t, "Read", startRead(st, 16), ErrStreamClosed)
+		expectErr(t, "Write", startWrite(st, []byte("late")), ErrStreamClosed)
+		expectErr(t, "CloseWrite", startCloseWrite(st), ErrStreamClosed)
+	})
 	// Close sends nothing when the two directions ended, but the stream is
 	// closed in the same way.
 	t.Run("Close after the two directions ended", func(t *testing.T) {

@@ -1,6 +1,10 @@
 package mux
 
-// writeFrame writes p, which is one full frame, to conn. All writes to conn
+import "slices"
+
+// writeFrame writes one frame to conn: the header h and then the payload p.
+// p is nil for a frame without a payload. For a data frame, the Length of h
+// must be the size of p. The two parts go out in one Write. All writes to conn
 // go through writeFrame, so the bytes of two frames do not mix. The caller
 // must not hold streamsLock or the stateLock of a stream: writeFrame can wait
 // until the peer reads.
@@ -19,20 +23,20 @@ package mux
 // not wait for it. The second check is after writeLock: the session can end
 // while writeFrame waits for the lock. The checks do not stop a write that
 // is in progress when the session ends. That write fails when conn closes.
-func (s *Session) writeFrame(p []byte) error {
-	select {
-	case <-s.closedEvent:
+func (s *Session) writeFrame(h header, p []byte) error {
+	if s.isEnded() {
 		return ErrSessionClosed
-	default:
 	}
+
 	s.writeLock.Lock()
 	defer s.writeLock.Unlock()
-	select {
-	case <-s.closedEvent:
+
+	if s.isEnded() {
 		return ErrSessionClosed
-	default:
 	}
-	_, err := s.conn.Write(p)
+
+	hBytes := h.encode()
+	_, err := s.conn.Write(slices.Concat(hBytes[:], p))
 	if err != nil {
 		s.Close()
 	}
@@ -44,9 +48,8 @@ func (s *Session) writeFrame(p []byte) error {
 // session. To drop the frame and continue is not possible: the peer would wait
 // for the reply to its ping, or use a stream that this end does not have.
 func (s *Session) enqueue(h header) bool {
-	b := h.encode()
 	select {
-	case s.sendQueue <- b:
+	case s.sendQueue <- h:
 		return true
 	default:
 		return false
@@ -68,8 +71,8 @@ func (s *Session) handleReplies() {
 		select {
 		case <-s.closedEvent:
 			return
-		case b := <-s.sendQueue:
-			s.writeFrame(b[:])
+		case h := <-s.sendQueue:
+			s.writeFrame(h, nil)
 		}
 	}
 }

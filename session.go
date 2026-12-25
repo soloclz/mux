@@ -57,7 +57,7 @@ type Session struct {
 	// to conn, so it puts them here, and handleReplies writes them. No
 	// goroutine closes sendQueue, because the receive goroutine can still
 	// send to it when the session ends.
-	sendQueue chan [headerSize]byte
+	sendQueue chan header
 
 	// openSlots counts the streams from Open that the peer has not answered.
 	// The answer is ACK when the peer accepts a stream, or RST when it
@@ -98,9 +98,8 @@ type Session struct {
 	unanswered map[uint32]bool
 
 	// closedEvent is closed when the session has ended. It is the only
-	// record of the end. A goroutine needs no lock to look at it: a receive
-	// from a closed channel returns immediately, and a select with a default
-	// case does not wait on an open one. Accept and handleReplies wait on it.
+	// record of the end. isEnded looks at it and does not wait. Open, Accept,
+	// handleReplies and sendPing wait on it, together with other channels.
 	//
 	// Close closes it with streamsLock held, and Open looks at it with
 	// streamsLock held. Thus Open adds its stream to streams before Close
@@ -150,7 +149,7 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 	}
 	return &Session{
 		acceptQueue:  make(chan *Stream, acceptBacklog),
-		sendQueue:    make(chan [headerSize]byte, repliesBacklog),
+		sendQueue:    make(chan header, repliesBacklog),
 		openSlots:    make(chan struct{}, acceptBacklog),
 		conn:         conn,
 		nextStreamID: nextStreamID,
@@ -160,6 +159,15 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		closedEvent:  make(chan struct{}),
 		goAwayEvent:  make(chan struct{}),
 	}
+}
+
+// deleteStream removes the stream with this ID from streams. After that, a
+// frame with the ID is a frame for a stream that is not known. The caller can
+// hold the stateLock of the stream, but not streamsLock.
+func (s *Session) deleteStream(id uint32) {
+	s.streamsLock.Lock()
+	delete(s.streams, id)
+	s.streamsLock.Unlock()
 }
 
 // Open starts a new stream and tells the peer about it. It does not wait
@@ -198,11 +206,9 @@ func (s *Session) Open() (*Stream, error) {
 	// takes one at random, so it cannot choose the error. The checks below do
 	// that in a fixed order: the end of the session, then the go away.
 	s.streamsLock.Lock()
-	select {
-	case <-s.closedEvent:
+	if s.isEnded() {
 		s.streamsLock.Unlock()
 		return nil, ErrSessionClosed
-	default:
 	}
 
 	select {
@@ -227,7 +233,6 @@ func (s *Session) Open() (*Stream, error) {
 	s.nextStreamID += 2
 
 	h := header{Type: typeWindowUpdate, Flags: flagSYN, StreamID: streamID}
-	b := h.encode()
 	stream := newStream(streamID, s)
 
 	// The stream goes into the two maps before the SYN goes out: the peer can
@@ -236,7 +241,7 @@ func (s *Session) Open() (*Stream, error) {
 	s.streams[h.StreamID] = stream
 	s.unanswered[h.StreamID] = true
 	s.streamsLock.Unlock()
-	err := s.writeFrame(b[:])
+	err := s.writeFrame(h, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -262,15 +267,12 @@ func (s *Session) Accept() (*Stream, error) {
 	case stream := <-s.acceptQueue:
 		// When the two cases are ready, select takes one of them at random.
 		// This check makes the result the same in the two cases.
-		select {
-		case <-s.closedEvent:
+		if s.isEnded() {
 			return nil, ErrSessionClosed
-		default:
 		}
 
 		h := header{Type: typeWindowUpdate, Flags: flagACK, StreamID: stream.id}
-		b := h.encode()
-		err := s.writeFrame(b[:])
+		err := s.writeFrame(h, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -310,13 +312,9 @@ func (s *Session) Close() error {
 		close(s.closedEvent)
 		s.streamsLock.Unlock()
 
-		// The Broadcast needs stateLock. Without it, a Read that has looked
-		// at closedEvent and has not started to wait yet does not get the
-		// Broadcast, and waits with no end.
+		// Wake each Read, and each Write that waits for window.
 		for _, stream := range streams {
-			stream.stateLock.Lock()
-			stream.cond.Broadcast()
-			stream.stateLock.Unlock()
+			stream.wake()
 		}
 
 		// conn.Close comes last: it can take time, and the goroutines that
@@ -325,4 +323,17 @@ func (s *Session) Close() error {
 	})
 
 	return nil
+}
+
+// isEnded returns true when the session has ended. It does not wait, and it
+// needs no lock. Open and the methods of a Stream call it with a lock held,
+// because the state must not change between the check and the step after it. A
+// goroutine that must wait for the end receives from closedEvent.
+func (s *Session) isEnded() bool {
+	select {
+	case <-s.closedEvent:
+		return true
+	default:
+		return false
+	}
 }
