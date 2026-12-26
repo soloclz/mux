@@ -46,6 +46,7 @@ peer reads `io.EOF` and can still reply. `Close` ends the two directions. Call
   example with TLS.
 - Each stream can hold 256 KiB of data from the peer, and the number of streams
   that you accept has no limit. Count them if you do not trust the peer.
+- Each session also keeps at most about 300 KiB of buffers.
 - A stream moves at most 256 KiB for each round trip of the network.
 
 ## License

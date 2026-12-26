@@ -26,6 +26,9 @@
 // that the program has accepted does not. A program that does not trust the
 // peer must count its open streams, and stop its calls to Accept or close
 // streams when there are too many.
+//
+// A Session also keeps at most about 300 KiB of buffers, for any number of
+// streams.
 package mux
 
 import "errors"
