@@ -111,6 +111,19 @@ func (st *Stream) wake() {
 	st.stateLock.Unlock()
 }
 
+// growReceiveWindow raises the receive window from initialWindow to
+// windowSize and returns the number of bytes that it added. The caller must
+// tell the peer that number after this, not before: the peer can send the
+// bytes as soon as it knows.
+func (st *Stream) growReceiveWindow() uint32 {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	extra := uint32(windowSize - initialWindow)
+	st.receiveWindow += extra
+	return extra
+}
+
 // Write sends p to the peer. It returns when all of p is written to the
 // connection; it does not wait until the peer reads the data. It divides p
 // into data frames of at most 32 KiB. If p is empty, Write sends nothing.

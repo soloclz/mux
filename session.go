@@ -252,6 +252,8 @@ func (s *Session) Open() (*Stream, error) {
 	s.streams[h.StreamID] = stream
 	s.unansweredOpens[h.StreamID] = true
 	s.streamsLock.Unlock()
+
+	h.Length = stream.growReceiveWindow()
 	err := s.writeFrame(h, nil)
 	if err != nil {
 		return nil, err
@@ -282,7 +284,7 @@ func (s *Session) Accept() (*Stream, error) {
 			return nil, ErrSessionClosed
 		}
 
-		h := header{Type: typeWindowUpdate, Flags: flagACK, StreamID: stream.id}
+		h := header{Type: typeWindowUpdate, Flags: flagACK, StreamID: stream.id, Length: stream.growReceiveWindow()}
 		err := s.writeFrame(h, nil)
 		if err != nil {
 			return nil, err
