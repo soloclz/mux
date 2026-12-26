@@ -43,6 +43,12 @@ type Session struct {
 
 	// conn is the connection. Only the receive goroutine reads from it.
 	conn io.ReadWriteCloser
+
+	// readBuf is the memory that payloadBuf gives out. Only the receive
+	// goroutine uses it, so it needs no lock. It grows to the largest payload
+	// that the peer has sent, at most windowSize.
+	readBuf []byte
+
 	// isServer is true for a Session from Server. It does not change, so it
 	// needs no lock.
 	isServer bool
@@ -76,6 +82,11 @@ type Session struct {
 	// wait until the peer reads, and then the session would stop reading
 	// while the peer waits in the same way.
 	writeLock sync.Mutex
+
+	// writeBuf holds the frame that writeFrame writes to conn. writeLock
+	// protects it. It keeps its memory for the next frame, so writeFrame does
+	// not allocate for each one.
+	writeBuf []byte
 
 	// streamsLock protects the three fields below it. No goroutine holds it
 	// while it waits, so the receive goroutine can lock it. A goroutine that

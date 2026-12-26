@@ -205,3 +205,13 @@ func (s *Session) receiveSYN(h header) error {
 
 	return nil
 }
+
+// payloadBuf returns n bytes of readBuf for the payload of one data frame. The
+// bytes can hold old data, so the caller must fill all of them. Only the
+// receive goroutine can call it, and the next call returns the same memory.
+func (s *Session) payloadBuf(n uint32) []byte {
+	if uint32(cap(s.readBuf)) < n {
+		s.readBuf = make([]byte, n)
+	}
+	return s.readBuf[:n]
+}

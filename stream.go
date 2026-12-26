@@ -332,12 +332,14 @@ func (st *Stream) receiveData(r io.Reader, length uint32) error {
 		return errProtocol
 	}
 
-	buf := make([]byte, length)
+	buf := st.session.payloadBuf(length)
 	_, err := io.ReadFull(r, buf)
 	if err != nil {
 		return err
 	}
 
+	// deliver copies p and does not keep it: the caller uses its memory again for
+	// the next frame.
 	st.deliver(buf)
 
 	return nil
