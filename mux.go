@@ -61,6 +61,12 @@ const initialWindow = 256 * 1024
 // 1 MiB that is about 10 MB/s when a round trip takes 100 ms.
 const windowSize = 1024 * 1024
 
+// minWindowUpdate is the smallest window update that Read sends. The peer
+// cannot use the window that Read keeps back, so a large value makes a stream
+// slow when a round trip is long: half of a window can cost half of the speed.
+// A small value makes Read write more frames.
+const minWindowUpdate = windowSize / 8
+
 // maxSendPayload is the largest payload that Write puts in one data frame.
 // While a frame goes out, no other stream can write to the connection, so a
 // small frame lets the other streams send sooner. It is the size of the

@@ -13,8 +13,8 @@ import (
 // frameMax is the largest payload that Write puts in one data frame.
 const frameMax = 32 * 1024
 
-// half is the smallest window update that Read sends: half of the full window.
-const half = fullWindow / 2
+// minUpdate is the smallest window update that Read sends.
+const minUpdate = fullWindow / 8
 
 // update returns the header that gives stream id n more bytes of window.
 func update(id uint32, n uint32) header {
@@ -82,7 +82,7 @@ func collect[T any](p *peer, what string, call <-chan result[T]) (T, []header) {
 
 // granted returns the number of bytes that the window updates in frames give
 // stream id. It fails the test if frames holds something else, or if an update
-// gives less than half of the window.
+// gives less than minUpdate.
 func granted(t *testing.T, frames []header, id uint32) int {
 	t.Helper()
 	total := 0
@@ -90,8 +90,8 @@ func granted(t *testing.T, frames []header, id uint32) int {
 		if h.Type != typeWindowUpdate || h.StreamID != id || h.Flags != 0 {
 			t.Fatalf("the session sent %+v, want a window update for stream %d without flags", h, id)
 		}
-		if h.Length < half {
-			t.Fatalf("the session sent a window update of %d bytes, want %d or more", h.Length, half)
+		if h.Length < minUpdate {
+			t.Fatalf("the session sent a window update of %d bytes, want %d or more", h.Length, minUpdate)
 		}
 		total += int(h.Length)
 	}
@@ -665,8 +665,7 @@ func TestRecvWindow(t *testing.T) {
 }
 
 // TestWindowUpdate checks when Read gives window back to the peer: when it
-// can give half of the window or more, and never for bytes that Read has not
-// taken.
+// can give minUpdate or more, and never for bytes that Read has not taken.
 func TestWindowUpdate(t *testing.T) {
 	// filled returns stream 1 of a new session after the peer sent a full
 	// window of data.
@@ -698,24 +697,24 @@ func TestWindowUpdate(t *testing.T) {
 		_, p, _ := filled(t)
 		p.expectQuiet("nothing called Read")
 	})
-	t.Run("no update for less than half of the window", func(t *testing.T) {
+	t.Run("no update for less than minUpdate", func(t *testing.T) {
 		st, p, b := filled(t)
 
-		got := await(t, "Read", read(st, half-1, 4096))
-		if !bytes.Equal(got, b[:half-1]) {
+		got := await(t, "Read", read(st, minUpdate-1, 4096))
+		if !bytes.Equal(got, b[:minUpdate-1]) {
 			t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
 		}
-		p.expectQuiet("Read took less than half of the window")
+		p.expectQuiet("Read took less than minUpdate")
 	})
-	t.Run("update at half of the window", func(t *testing.T) {
+	t.Run("update at minUpdate", func(t *testing.T) {
 		st, p, b := filled(t)
 
-		got, frames := collect(p, "Read", read(st, half, 4096))
-		if !bytes.Equal(got, b[:half]) {
+		got, frames := collect(p, "Read", read(st, minUpdate, 4096))
+		if !bytes.Equal(got, b[:minUpdate]) {
 			t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
 		}
-		if n := granted(t, frames, 1); n != half {
-			t.Fatalf("the window updates give %d bytes, want %d", n, half)
+		if n := granted(t, frames, 1); n != minUpdate {
+			t.Fatalf("the window updates give %d bytes, want %d", n, minUpdate)
 		}
 		p.expectQuiet("Read returned")
 	})
@@ -731,8 +730,8 @@ func TestWindowUpdate(t *testing.T) {
 			if n > fullWindow {
 				t.Fatalf("the window updates give %d bytes, but Read took %d", n, fullWindow)
 			}
-			if fullWindow-n >= half {
-				t.Fatalf("the window updates give %d bytes after Read took %d, want all but less than %d", n, fullWindow, half)
+			if fullWindow-n >= minUpdate {
+				t.Fatalf("the window updates give %d bytes after Read took %d, want all but less than %d", n, fullWindow, minUpdate)
 			}
 
 			// The peer can send what the updates gave, and not one byte more.
@@ -795,8 +794,8 @@ func TestWindowUpdate(t *testing.T) {
 		for sent := 0; sent < len(b); {
 			if room == 0 {
 				h := p.read()
-				if h.Type != typeWindowUpdate || h.StreamID != 1 || h.Flags != 0 || h.Length < half {
-					t.Fatalf("the session sent %+v, want a window update of %d bytes or more for stream 1", h, half)
+				if h.Type != typeWindowUpdate || h.StreamID != 1 || h.Flags != 0 || h.Length < minUpdate {
+					t.Fatalf("the session sent %+v, want a window update of %d bytes or more for stream 1", h, minUpdate)
 				}
 				room += int(h.Length)
 				if room > fullWindow {

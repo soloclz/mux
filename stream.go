@@ -384,9 +384,9 @@ func (st *Stream) receiveData(r io.Reader, length uint32) error {
 // before the RST, no data is missing: Read returns the data and io.EOF.
 //
 // Read also tells the peer that it can send more. It writes that to the
-// connection each time the program has read half of a window, so Read can wait
-// for the connection. If that write fails, the session ends. This Read still
-// returns its bytes and a nil error, and a later Read returns the error.
+// connection each time the program has read 128 KiB, so Read can wait for the
+// connection. If that write fails, the session ends. This Read still returns
+// its bytes and a nil error, and a later Read returns the error.
 //
 // When the session ends, Read still returns the data that arrived before.
 // After that data it returns io.EOF if the FIN of the peer arrived, because
@@ -419,7 +419,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 // read adds that number to receiveWindow before it returns, because the peer
 // can send the bytes as soon as it gets the window update.
 //
-// One window update for half of a window or more costs less than one for each
+// One window update for minWindowUpdate or more costs less than one for each
 // Read. After the FIN of the peer the number is always 0. The peer sends no
 // more data, so it needs no window, and it can have closed the connection: a
 // write that fails would end the session while buf still has data. read makes
@@ -439,7 +439,7 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 			}
 			st.taken += uint32(n)
 			delta := uint32(0)
-			if st.taken >= windowSize/2 && st.readErr == nil {
+			if st.taken >= minWindowUpdate && st.readErr == nil {
 				delta = st.taken
 				st.receiveWindow += delta
 				st.taken = 0

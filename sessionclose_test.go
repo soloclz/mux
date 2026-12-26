@@ -643,7 +643,7 @@ func TestSessionCloseNoWrite(t *testing.T) {
 		expectFailed(t, "the second Write", second)
 		expectNoWrite(t, conn)
 	})
-	// Read sends a window update when it has taken half of the window.
+	// Read sends a window update when it has taken minUpdate.
 	t.Run("Read that takes a full window", func(t *testing.T) {
 		conn, p := newPeer(t)
 		s := Client(conn)
@@ -698,7 +698,7 @@ func TestSessionCloseNoWait(t *testing.T) {
 		st := setup(t, func(*peer) {})
 		expectErr(t, "Close of the stream", startClose(st), ErrSessionClosed)
 	})
-	// Read has a window update to send when it has taken half of the window.
+	// Read has a window update to send when it has taken minUpdate.
 	t.Run("Read that takes a full window", func(t *testing.T) {
 		data := pattern(3, fullWindow)
 		st := setup(t, func(p *peer) {
@@ -855,10 +855,10 @@ func TestWriteFails(t *testing.T) {
 		})
 	}
 
-	// Read writes a window update when it has taken half of the window. The
-	// write fails, and the session ends. Read must still return all the data
-	// that arrived: it returns the data with a nil error, and reports the
-	// end of the session only when no data is left.
+	// Read writes a window update when it has taken minUpdate. The write
+	// fails, and the session ends. Read must still return all the data that
+	// arrived: it returns the data with a nil error, and reports the end of
+	// the session only when no data is left.
 	t.Run("window update of Read", func(t *testing.T) {
 		inner, p := newPeer(t)
 		conn := &brokenConn{ReadWriteCloser: inner}
