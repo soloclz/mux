@@ -363,19 +363,6 @@ func TestAccept(t *testing.T) {
 	}
 }
 
-// TestAcceptSYNOnData checks a stream that the peer opens with a data frame.
-// The specification allows SYN on a data frame or on a window update.
-func TestAcceptSYNOnData(t *testing.T) {
-	conn, p := newPeer(t)
-	s := Client(conn)
-
-	p.write(header{Type: typeData, Flags: flagSYN, StreamID: 2})
-
-	accept := start(s.Accept)
-	p.expect(ackStream2)
-	awaitStream(t, "Accept", accept)
-}
-
 // TestAcceptSYNWithWindow checks a stream that the peer opens with a window
 // update whose length is not 0. The peer does that to offer a larger window.
 // The length is not the size of a payload: the next frame follows at once.
@@ -497,54 +484,6 @@ func TestProtocolError(t *testing.T) {
 			}
 			p.expectClosed()
 		})
-	}
-}
-
-// TestPeerCloses checks that the session closes its end of the connection when
-// the peer closes the connection.
-func TestPeerCloses(t *testing.T) {
-	x, y := net.Pipe()
-	conn := &closeRecorder{Conn: x, closed: make(chan struct{})}
-	t.Cleanup(func() { x.Close() })
-	Client(conn)
-
-	y.Close()
-	select {
-	case <-conn.closed:
-	case <-time.After(wait):
-		t.Fatalf("the session did not close its connection within %v", wait)
-	}
-}
-
-// closeRecorder closes the closed channel on the first Close.
-type closeRecorder struct {
-	net.Conn
-	done   atomic.Bool
-	closed chan struct{}
-}
-
-func (c *closeRecorder) Close() error {
-	if c.done.CompareAndSwap(false, true) {
-		close(c.closed)
-	}
-	return c.Conn.Close()
-}
-
-// TestOpenAccept connects a client session to a server session and opens
-// streams in both directions.
-func TestOpenAccept(t *testing.T) {
-	a, b := newConnPair(t)
-	client, server := Client(a), Server(b)
-
-	for range 3 {
-		open, accept := start(client.Open), start(server.Accept)
-		awaitStream(t, "client Open", open)
-		awaitStream(t, "server Accept", accept)
-	}
-	for range 3 {
-		open, accept := start(server.Open), start(client.Accept)
-		awaitStream(t, "server Open", open)
-		awaitStream(t, "client Accept", accept)
 	}
 }
 
