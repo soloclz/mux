@@ -45,11 +45,15 @@ const acceptBacklog = 256
 // or opens too many streams faster than the replies go out.
 const sendBacklog = 64
 
-// windowSize is the window of a stream in each direction when the stream
-// opens: the yamux specification gives 256 KiB. It is also the largest
-// payload that a data frame from the peer can have, because no frame can be
-// larger than a full window. A frame with a larger payload breaks the
-// protocol.
+// initialWindow is the window of a stream in each direction when the stream
+// opens. The yamux specification gives this value, and the two ends use it
+// until a window update changes it.
+const initialWindow = 256 * 1024
+
+// windowSize is the window that this end gives to the peer on each stream. It
+// is also the largest payload that a data frame from the peer can have,
+// because no frame can be larger than a full window. A frame with a larger
+// payload breaks the protocol.
 const windowSize = 256 * 1024
 
 // maxSendPayload is the largest payload that Write puts in one data frame.

@@ -92,11 +92,11 @@ type Stream struct {
 	sendLock sync.Mutex
 }
 
-// newStream returns a Stream of s that has no data and a full window in each
-// direction. The caller adds it to streams. cond needs the address of
+// newStream returns a Stream of s that has no data and the initial window in
+// each direction. The caller adds it to streams. cond needs the address of
 // stateLock, so the Stream exists before cond gets its lock.
 func newStream(id uint32, s *Session) *Stream {
-	stream := Stream{id: id, session: s, sendWindow: windowSize, receiveWindow: windowSize}
+	stream := Stream{id: id, session: s, sendWindow: initialWindow, receiveWindow: initialWindow}
 	stream.cond.L = &stream.stateLock
 	return &stream
 }
