@@ -65,6 +65,8 @@ type exclusiveConn struct {
 	// Write starts at that time looks at lateWrites.
 	closed     atomic.Bool
 	lateWrites atomic.Int32
+	// dropPing makes Write drop the next ping, and then becomes false.
+	dropPing bool
 }
 
 func (c *exclusiveConn) Close() error {
@@ -92,6 +94,10 @@ func (c *exclusiveConn) Write(p []byte) (int, error) {
 		c.overlap.Store(true)
 	}
 	defer c.writing.Add(-1)
+	if c.dropPing && p[1] == byte(typePing) && p[3] == byte(flagSYN) {
+		c.dropPing = false
+		return len(p), nil
+	}
 	return c.Conn.Write(p)
 }
 
@@ -121,11 +127,12 @@ type peer struct {
 }
 
 // newPeer returns a connection for the session under test and the peer at its
-// far end.
+// far end. The connection drops the ping that each session sends at its start,
+// because only TestRTT is about it.
 func newPeer(t *testing.T) (io.ReadWriteCloser, *peer) {
 	t.Helper()
 	x, y := net.Pipe()
-	c := &exclusiveConn{Conn: x}
+	c := &exclusiveConn{Conn: x, dropPing: true}
 	t.Cleanup(func() {
 		x.Close()
 		y.Close()

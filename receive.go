@@ -1,6 +1,9 @@
 package mux
 
-import "io"
+import (
+	"io"
+	"time"
+)
 
 // receive reads frames from conn. It queues the streams that the peer opens,
 // gives the payload of each data frame to its stream, and tells a stream when
@@ -142,16 +145,21 @@ func (s *Session) receiveGoAway(h header) error {
 	return nil
 }
 
-// receivePing handles a ping. SYN asks for a reply; it opens no stream. A ping
-// without SYN is a reply to a ping of this end: activityReader has recorded
-// that something arrived, and there is nothing more to do. The stream ID of a
-// ping has no meaning.
+// receivePing handles a ping. SYN asks for a reply; it opens no stream. ACK is
+// a reply to a ping of this end: the first one gives rtt, and for the others
+// there is nothing to do, because activityReader has recorded that something
+// arrived. The stream ID of a ping has no meaning.
 func (s *Session) receivePing(h header) error {
 	if h.Flags&flagSYN != 0 {
 		if !s.replyPing(h.Length) {
 			return errSendQueueFull
 		}
 	}
+
+	if h.Flags&flagACK != 0 && s.rtt.Load() == 0 {
+		s.rtt.Store(int64(time.Since(s.firstPingAt)))
+	}
+
 	return nil
 }
 

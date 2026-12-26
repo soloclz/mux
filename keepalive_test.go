@@ -75,6 +75,43 @@ func TestKeepAlive(t *testing.T) {
 	})
 }
 
+// TestRTT checks that the session measures the round trip with a ping at its
+// start, and that only the first reply counts.
+func TestRTT(t *testing.T) {
+	for _, r := range roles {
+		bubble(t, r.name, func(t *testing.T) {
+			conn, p := newPeer(t)
+			conn.(*exclusiveConn).dropPing = false
+			s := r.new(conn)
+			expectRTT := func(when string, want time.Duration) {
+				t.Helper()
+				p.sync()
+				if got := time.Duration(s.rtt.Load()); got != want {
+					t.Fatalf("%s: the round trip is %v, want %v", when, got, want)
+				}
+			}
+
+			h := p.read()
+			if h != ping(h.Length) {
+				t.Fatalf("the session sent %+v first, want a ping", h)
+			}
+			time.Sleep(50 * time.Millisecond)
+			p.write(ping(7))
+			p.expectFrame(pingReply(7))
+			p.write(header{Type: typePing})
+			expectRTT("after pings that are not a reply", 0)
+
+			time.Sleep(50 * time.Millisecond)
+			p.write(pingReply(h.Length))
+			expectRTT("after the first reply", 100*time.Millisecond)
+
+			time.Sleep(time.Second)
+			p.write(pingReply(h.Length))
+			expectRTT("after the second reply", 100*time.Millisecond)
+		})
+	}
+}
+
 // expectAlive fails the test if the session has ended.
 func expectAlive(t *testing.T, s *Session) {
 	t.Helper()

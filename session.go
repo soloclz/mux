@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Session carries many streams over one connection. Each end of the
@@ -141,6 +142,16 @@ type Session struct {
 	// sets it to 0. It is an atomic value and needs no lock: no goroutine
 	// waits for it, and no other field must agree with it.
 	unansweredPings atomic.Int32
+
+	// firstPingAt is the time at which newSession queued the first ping. It
+	// does not change, so it needs no lock.
+	firstPingAt time.Time
+
+	// rtt is the time of one round trip in nanoseconds: from firstPingAt to
+	// the first reply. It is 0 before that reply. Later replies do not change
+	// it, because they can wait behind a lot of data. It is an atomic value,
+	// because only the receive goroutine sets it and others can load it.
+	rtt atomic.Int64
 }
 
 // Client returns a Session that uses odd stream IDs. The other end of conn
@@ -171,7 +182,7 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 	if isServer {
 		nextStreamID = 2
 	}
-	return &Session{
+	s := &Session{
 		acceptQueue:     make(chan *Stream, acceptBacklog),
 		sendQueue:       make(chan header, sendBacklog),
 		openSlots:       make(chan struct{}, acceptBacklog),
@@ -185,6 +196,10 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		closedEvent:     make(chan struct{}),
 		goAwayEvent:     make(chan struct{}),
 	}
+	// Measure the round trip now, while no stream has data to send: see rtt.
+	s.firstPingAt = time.Now()
+	s.enqueue(header{Type: typePing, Flags: flagSYN})
+	return s
 }
 
 // deleteStream removes the stream with this ID from streams. After that, a
