@@ -174,7 +174,7 @@ func FuzzReceive(f *testing.F) {
 			if id == 2 {
 				limit = fullWindow
 			}
-			if n := st.buf.Len(); int(st.fullWindow) != limit || n > limit {
+			if n := st.unread.Len(); int(st.fullWindow) != limit || n > limit {
 				t.Errorf("stream %d holds %d bytes with a window of %d, want a window of %d and not more data", id, n, st.fullWindow, limit)
 			}
 		}

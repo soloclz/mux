@@ -909,7 +909,7 @@ func TestRelayAbort(t *testing.T) {
 func bufferSize(st *Stream) int {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
-	return st.buf.Cap()
+	return st.unread.Cap()
 }
 
 // TestBufferReleased checks that a stream holds no memory for data after
