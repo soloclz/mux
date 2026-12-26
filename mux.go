@@ -38,53 +38,43 @@ import "errors"
 
 // acceptBacklog is the number of streams that the peer can open before Accept
 // takes them. The session refuses a stream above that number. Open uses the
-// same number as the limit for the peer: see openSlots.
+// same limit for the peer: see openSlots.
 const acceptBacklog = 256
 
-// sendBacklog is the number of frames that can wait in sendQueue. When
-// the queue is full and one more frame must go out, the session ends: without
-// a limit, a peer that sends frames and does not read the replies could use
-// all the memory. A peer that reads can also fill the queue, if it sends pings
-// or opens too many streams faster than the replies go out.
+// sendBacklog is the number of frames that can wait in sendQueue. When the
+// queue is full, the session ends: without a limit, a peer that does not read
+// could use all the memory.
 const sendBacklog = 64
 
-// initialWindow is the window of a stream in each direction when the stream
-// opens. The yamux specification gives this value, and the two ends use it
-// until a window update changes it.
+// initialWindow is the window of a new stream in each direction. The yamux
+// specification gives this value.
 const initialWindow = 256 * 1024
 
 // windowSize is the window that this end gives to the peer on a new stream. It
 // can grow to maxWindowSize: see growAfterLapLocked.
 const windowSize = 1024 * 1024
 
-// maxWindowSize is the largest window that this end gives to the peer. It is
-// also the largest payload that a data frame from the peer can have, because
-// no frame can be larger than the window. A frame with a larger payload breaks
-// the protocol.
-//
-// The peer can send at most one window on a stream for each round trip. With
-// 4 MiB that is about 40 MB/s when a round trip takes 100 ms. A larger value
-// uses more memory, and does not help a TCP connection that has the default
-// buffers of Linux: their limit is about the same.
+// maxWindowSize is the largest window that this end gives to the peer, and
+// thus the largest payload that a data frame from the peer can have. The peer
+// can send one window for each round trip: with 4 MiB that is about 40 MB/s
+// at 100 ms, and a TCP connection with the default buffers of Linux has about
+// the same limit.
 const maxWindowSize = 4 * 1024 * 1024
 
-// minWindowUpdate is the smallest window update that Read sends. The peer
-// cannot use the window that Read keeps back, so a large value makes a stream
-// slow when a round trip is long: half of a window can cost half of the speed.
-// A small value makes Read write more frames.
+// minWindowUpdate is the smallest window update that Read sends. A large
+// value makes a stream slow when a round trip is long, and a small value
+// makes Read write more frames.
 const minWindowUpdate = windowSize / 8
 
-// maxSendPayload is the largest payload that Write puts in one data frame.
-// While a frame goes out, no other stream can write to the connection, so a
-// lower limit lets the other streams send sooner. It is the size of the
-// buffer of io.Copy: one Write of a relay is one frame. The header is not part
-// of it, and it is no limit for the frames of the peer.
+// maxSendPayload is the largest payload that Write puts in one data frame. No
+// other stream can write while a frame goes out, so a lower limit lets them
+// send sooner. It is the size of the buffer of io.Copy: one Write of a relay
+// is one frame.
 const maxSendPayload = 32 * 1024
 
-// maxSmallPayload is the largest payload of a small frame. A small frame does
-// not wait for all the large ones: see largeFrameLock. With its header it fits
-// in one TCP segment on most networks, so it takes almost no time from the
-// other frames.
+// maxSmallPayload is the largest payload of a small frame, which does not
+// wait for all the large ones: see largeFrameLock. With its header it fits in
+// one TCP segment on most networks.
 const maxSmallPayload = 1024
 
 var (
@@ -94,29 +84,23 @@ var (
 	// that this end has ended with Close.
 	ErrStreamClosed = errors.New("mux: read/write on closed stream")
 	// ErrStreamReset is the error of Read, Write and CloseWrite on a stream
-	// that the peer has ended with RST. The peer sends RST for a Close, and
-	// to refuse a stream when too many streams wait for its Accept. If a
-	// stream gets a Close and an RST, the one that comes first sets the
-	// error. Read does not return it if the peer sent FIN before the RST.
+	// that the peer has ended with RST: the peer called Close, or it refused
+	// the stream because too many streams wait for its Accept.
 	ErrStreamReset = errors.New("mux: read/write on reset stream")
 
-	// ErrSessionClosed is the error of Open, Accept, Read, Write and
-	// CloseWrite after the session has ended. A stream that ended with Close
-	// or with an RST before that keeps its own error. Close of a stream
-	// returns ErrSessionClosed too when it has an RST to send.
+	// ErrSessionClosed is the error of Open, Accept and the methods of a
+	// Stream after the session has ended. A stream that ended before that
+	// keeps its own error.
 	ErrSessionClosed = errors.New("mux: session closed")
 	// ErrStreamsExhausted is the error of Open when the session has used all
-	// its stream IDs. The streams that are open continue. To open more
-	// streams, the program makes a new Session.
+	// its stream IDs. To open more streams, make a new Session.
 	ErrStreamsExhausted = errors.New("mux: streams exhausted")
 	// ErrGoAway is the error of Open after the peer has said that it accepts
-	// no new streams. The streams that are open continue, and the peer can
-	// still open streams. To open more streams, the program makes a new
-	// Session.
+	// no new streams. The streams that are open continue.
 	ErrGoAway = errors.New("mux: go away")
 
 	// The errors below tell why the receive goroutine ends the session. The
-	// program does not get them: after the end it gets ErrSessionClosed.
+	// program does not get them.
 
 	// errProtocol means that the peer sent a frame that the protocol does not
 	// permit.
