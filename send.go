@@ -26,8 +26,8 @@ func (s *Session) writeFrame(h header, p []byte) error {
 		return ErrSessionClosed
 	}
 
-	s.writeLock.Lock()
-	defer s.writeLock.Unlock()
+	s.writeLock <- struct{}{}
+	defer func() { <-s.writeLock }()
 
 	if s.isEnded() {
 		return ErrSessionClosed

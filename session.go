@@ -77,11 +77,15 @@ type Session struct {
 	// no Open waits for a place any more.
 	openSlots chan struct{}
 
-	// writeLock lets only one Write to conn run at a time. Only writeFrame
-	// locks it. The receive goroutine must not lock writeLock: a Write can
-	// wait until the peer reads, and then the session would stop reading
-	// while the peer waits in the same way.
-	writeLock sync.Mutex
+	// writeLock lets only one Write to conn run at a time. A goroutine holds
+	// it while its element is in the channel. The goroutines that wait for it
+	// get it in order, so the streams take turns. With a sync.Mutex, a stream
+	// that sends much data would lock it again before the others.
+	//
+	// Only writeFrame locks it. The receive goroutine must not lock writeLock:
+	// a Write can wait until the peer reads, and then the session would stop
+	// reading while the peer waits in the same way.
+	writeLock chan struct{}
 
 	// writeBuf holds the frame that writeFrame writes to conn. writeLock
 	// protects it. It keeps its memory for the next frame, so writeFrame does
@@ -162,6 +166,7 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		acceptQueue:     make(chan *Stream, acceptBacklog),
 		sendQueue:       make(chan header, sendBacklog),
 		openSlots:       make(chan struct{}, acceptBacklog),
+		writeLock:       make(chan struct{}, 1),
 		conn:            conn,
 		nextStreamID:    nextStreamID,
 		isServer:        isServer,

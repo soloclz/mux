@@ -477,6 +477,49 @@ func TestNoAllocation(t *testing.T) {
 	}
 }
 
+// TestWriteTurns checks that two streams that send much data take turns. If
+// one stream can send many frames before the other, a small message waits for
+// all of them.
+func TestWriteTurns(t *testing.T) {
+	const frames = 300
+	conn, p := newPeer(t)
+	s := Client(conn)
+	x, y := openStream(t, s, p, 1), openStream(t, s, p, 3)
+	p.write(update(1, frames*frameMax))
+	p.write(update(3, frames*frameMax))
+	p.sync()
+	b := make([]byte, frames*frameMax)
+	writeX, writeY := startWrite(x, b), startWrite(y, b)
+	// The peer reads nothing yet, so the two calls wait for the connection.
+	waiting(t, "Write", writeX, writeY)
+
+	left := map[uint32]int{1: frames, 3: frames}
+	// next reads one frame and returns its stream ID.
+	next := func() uint32 {
+		h := p.read()
+		p.readPayload(h.Length)
+		left[h.StreamID]--
+		return h.StreamID
+	}
+	total, turns, last := 0, 0, uint32(0)
+	for left[1] > 0 && left[3] > 0 {
+		id := next()
+		total++
+		if id != last {
+			turns++
+		}
+		last = id
+	}
+	for left[1] > 0 || left[3] > 0 {
+		next()
+	}
+	await(t, "Write on stream 1", writeX)
+	await(t, "Write on stream 3", writeY)
+	if turns < total/2 {
+		t.Errorf("the stream changed %d times in %d frames, want %d or more", turns, total, total/2)
+	}
+}
+
 // TestStreamsConcurrent moves 100 KiB in each direction on eight streams at
 // the same time. A session that stops reading while it writes, or while it
 // waits for a lock that a writer holds, makes both sessions wait for each other
