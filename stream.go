@@ -38,8 +38,8 @@ type Stream struct {
 	// of the stream. A goroutine holds it for a short time only. It must not
 	// write to the connection while it holds stateLock, because that write
 	// can wait for the peer. Thus the receive goroutine, Close, and Close of
-	// the session can always lock stateLock. A goroutine that holds it can
-	// lock streamsLock of the session, but not sendLock.
+	// the session can always lock stateLock. A goroutine that holds it must
+	// not lock another lock.
 	stateLock sync.Mutex
 	// buf holds the data that arrived from the peer and that Read has not
 	// taken yet. Close and an RST from the peer replace it with an empty one
@@ -273,21 +273,22 @@ func (st *Stream) receiveFIN() {
 // deliver.
 func (st *Stream) receiveRST() {
 	st.stateLock.Lock()
-	defer st.stateLock.Unlock()
 	if st.session.isEnded() {
+		st.stateLock.Unlock()
 		return
 	}
 
 	if st.err != nil {
+		st.stateLock.Unlock()
 		return
 	}
 
 	st.err = ErrStreamReset
 	st.buf = bytes.Buffer{}
+	st.cond.Broadcast()
+	st.stateLock.Unlock()
 
 	st.session.deleteStream(st.id)
-
-	st.cond.Broadcast()
 }
 
 // addSendWindow adds n, the Length of a window update from the peer, to
@@ -506,13 +507,11 @@ func (st *Stream) Close() error {
 		st.stateLock.Unlock()
 		return nil
 	}
-
-	st.session.deleteStream(st.id)
-
 	st.err = ErrStreamClosed
-
 	st.cond.Broadcast()
 	st.stateLock.Unlock()
+
+	st.session.deleteStream(st.id)
 
 	if receivedFIN && sentFIN {
 		return nil

@@ -90,8 +90,7 @@ type Session struct {
 
 	// streamsLock protects the three fields below it. No goroutine holds it
 	// while it waits, so the receive goroutine can lock it. A goroutine that
-	// holds it must not lock a lock of a stream: Close and receiveRST lock
-	// in the opposite order.
+	// holds it must not lock another lock.
 	streamsLock sync.Mutex
 	// nextStreamID is the ID of the next stream that Open starts.
 	nextStreamID uint32
@@ -174,8 +173,8 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 }
 
 // deleteStream removes the stream with this ID from streams. After that, a
-// frame with the ID is a frame for a stream that is not known. The caller can
-// hold the stateLock of the stream, but not streamsLock.
+// frame with the ID is a frame for a stream that is not known. The caller must
+// not hold stateLock or streamsLock.
 func (s *Session) deleteStream(id uint32) {
 	s.streamsLock.Lock()
 	delete(s.streams, id)
