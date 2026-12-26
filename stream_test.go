@@ -452,6 +452,28 @@ func TestEcho(t *testing.T) {
 	}
 }
 
+// TestNoAllocation checks that a message and its reply on an open stream
+// allocate no memory. A session that allocates for each frame is slower, and
+// no other test fails because of that.
+func TestNoAllocation(t *testing.T) {
+	a, b := newConnPair(t)
+	x, y := streamPair(t, Client(a), Server(b))
+	go io.Copy(y, y)
+
+	msg := make([]byte, 1024)
+	allocs := testing.AllocsPerRun(500, func() {
+		if _, err := x.Write(msg); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadFull(x, msg); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("a message and its reply allocate memory %v times, want 0", allocs)
+	}
+}
+
 // TestStreamsConcurrent moves 100 KiB in each direction on eight streams at
 // the same time. A session that stops reading while it writes, or while it
 // waits for a lock that a writer holds, makes both sessions wait for each other
