@@ -81,7 +81,7 @@ type Stream struct {
 	// waits for comes with a Broadcast, also the end of the session. The
 	// goroutines wait for different things, so each one must look at the
 	// state again when it wakes.
-	cond *sync.Cond
+	cond sync.Cond
 
 	// sendLock lets only one Write or CloseWrite of the stream run at a
 	// time. It protects no field. A Write holds it until all its frames are
@@ -97,7 +97,7 @@ type Stream struct {
 // stateLock, so the Stream exists before cond gets its value.
 func newStream(id uint32, s *Session) *Stream {
 	stream := Stream{id: id, session: s, sendWindow: windowSize, receiveWindow: windowSize}
-	stream.cond = sync.NewCond(&stream.stateLock)
+	stream.cond.L = &stream.stateLock
 	return &stream
 }
 
