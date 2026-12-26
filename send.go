@@ -1,7 +1,5 @@
 package mux
 
-import "slices"
-
 // writeFrame writes one frame to conn: the header h and then the payload p.
 // p is nil for a frame without a payload. For a data frame, the Length of h
 // must be the size of p. The two parts go out in one Write. All writes to conn
@@ -36,7 +34,9 @@ func (s *Session) writeFrame(h header, p []byte) error {
 	}
 
 	hBytes := h.encode()
-	_, err := s.conn.Write(slices.Concat(hBytes[:], p))
+	s.writeBuf = append(s.writeBuf[:0], hBytes[:]...)
+	s.writeBuf = append(s.writeBuf, p...)
+	_, err := s.conn.Write(s.writeBuf)
 	if err != nil {
 		s.Close()
 	}
