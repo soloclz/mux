@@ -438,13 +438,41 @@ func TestRST(t *testing.T) {
 		p.sync()
 		expectErr(t, "Read after the RST", startRead(st, 16), ErrStreamReset)
 	})
+	// The peer called CloseWrite and then Close. The FIN tells that all the
+	// data arrived, so only Write fails.
 	t.Run("RST after FIN", func(t *testing.T) {
 		conn, p := newPeer(t)
 		st := openStream(t, Client(conn), p, 1)
 
+		p.writeData(1, []byte("hello"))
 		p.write(fin(1))
-		expectEOF(t, st)
 		p.write(rst(1))
+		p.sync()
+		expectErr(t, "Write after the RST", startWrite(st, []byte("late")), ErrStreamReset)
+		expectData(t, st, []byte("hello"))
+		expectEOF(t, st)
+	})
+	// Close drops the data, so io.EOF would tell the program that it has read
+	// all of it.
+	t.Run("RST after FIN, then Close", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+
+		p.writeData(1, []byte("hello"))
+		p.write(fin(1))
+		p.write(rst(1))
+		p.sync()
+		await(t, "Close", startClose(st))
+		expectErr(t, "Read after Close", startRead(st, 16), ErrStreamReset)
+	})
+	// The session handles the RST first and drops the data. The FIN must not
+	// change the error to io.EOF.
+	t.Run("RST and FIN on one frame", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+
+		p.writeData(1, []byte("hello"))
+		p.write(header{Type: typeWindowUpdate, Flags: flagRST | flagFIN, StreamID: 1})
 		p.sync()
 		expectErr(t, "Read after the RST", startRead(st, 16), ErrStreamReset)
 	})

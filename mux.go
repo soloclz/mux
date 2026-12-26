@@ -16,8 +16,9 @@
 //
 // The peer is the other end of the connection. FIN is the message of
 // CloseWrite: no more data comes in this direction. RST is the message of
-// Close: the stream has ended, and data can be missing. The window of a stream
-// is the number of bytes that one end can send before the other end reads.
+// Close: the stream has ended, and data can be missing if no FIN came before.
+// The window of a stream is the number of bytes that one end can send before
+// the other end reads.
 //
 // # Memory
 //
@@ -77,7 +78,7 @@ var (
 	// that the peer has ended with RST. The peer sends RST for a Close, and
 	// to refuse a stream when too many streams wait for its Accept. If a
 	// stream gets a Close and an RST, the one that comes first sets the
-	// error.
+	// error. Read does not return it if the peer sent FIN before the RST.
 	ErrStreamReset = errors.New("mux: read/write on reset stream")
 
 	// ErrSessionClosed is the error of Open, Accept, Read, Write and

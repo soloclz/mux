@@ -42,24 +42,27 @@ type Stream struct {
 	// not lock another lock.
 	stateLock sync.Mutex
 	// buf holds the data that arrived from the peer and that Read has not
-	// taken yet. Close and an RST from the peer replace it with an empty one
-	// to release its memory: the program or acceptQueue can keep the Stream
-	// for a long time after that. Reset of the buffer would keep the memory.
+	// taken yet. Close, and an RST that comes before the FIN, replace it with
+	// an empty one to release its memory: the program or acceptQueue can keep
+	// the Stream for a long time after that. Reset of the buffer would keep
+	// the memory.
 	buf bytes.Buffer
-	// receivedFIN is true when the peer has sent FIN. It stays true, and no
-	// data goes into buf after that.
-	receivedFIN bool
 
 	// sentFIN is true after CloseWrite. It stays true.
 	sentFIN bool
 
-	// err is nil until Close on this end or an RST from the peer ends the
-	// stream. Then it is the error that the methods return: ErrStreamClosed or
-	// ErrStreamReset. The one that comes first sets it, and after that it does
-	// not change. Two other ends are not in err: when each end has sent its
-	// FIN, sentFIN and receivedFIN tell that, and when the session ends,
-	// isEnded of the session tells that.
-	err error
+	// writeErr is the error of Write and CloseWrite when the stream has ended:
+	// ErrStreamClosed after Close on this end, or ErrStreamReset after an RST
+	// from the peer. The one that comes first sets it, and after that it does
+	// not change. sentFIN and the end of the session are not in writeErr: see
+	// writeErrLocked.
+	writeErr error
+
+	// readErr is the error of Read when buf is empty. It is nil while more
+	// data can arrive. A FIN sets it to io.EOF and an RST to ErrStreamReset,
+	// and the first of the two stays: an RST after the FIN takes no data away.
+	// Close drops buf, so it always replaces readErr, with writeErr.
+	readErr error
 
 	// sendWindow is the number of bytes that Write can send before it must
 	// wait. Write decreases it, and a window update from the peer increases
@@ -219,8 +222,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 // Read does not use it: it returns data and io.EOF before it looks at the
 // session. The caller must hold stateLock.
 func (st *Stream) writeErrLocked() error {
-	if st.err != nil {
-		return st.err
+	if st.writeErr != nil {
+		return st.writeErr
 	}
 	if st.session.isEnded() {
 		return ErrSessionClosed
@@ -251,7 +254,7 @@ func (st *Stream) deliver(p []byte) {
 	if st.session.isEnded() {
 		return
 	}
-	if !st.receivedFIN && st.err == nil {
+	if st.readErr == nil {
 		st.buf.Write(p)
 	}
 
@@ -259,31 +262,34 @@ func (st *Stream) deliver(p []byte) {
 }
 
 // receiveFIN records that the peer sends no more data, and wakes the
-// goroutines that wait in Read. A second call changes nothing. After the end
-// of the session it changes nothing: see deliver.
+// goroutines that wait in Read. After a FIN, an RST or Close it changes
+// nothing. After the end of the session it changes nothing: see deliver.
 func (st *Stream) receiveFIN() {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
 	if st.session.isEnded() {
 		return
 	}
-	st.receivedFIN = true
-
+	if st.readErr == nil {
+		st.readErr = io.EOF
+	}
 	st.cond.Broadcast()
 }
 
 // receiveRST records that the peer has ended the stream in the two
-// directions, drops the data that no Read took, removes the stream from the
-// session, and wakes the goroutines that wait in Read and a Write that waits
-// for window. It does not lock sendLock: a Write holds sendLock while it
-// waits, and the receive goroutine must not wait for it. A Write that waits
-// for the connection still sends the frame that it has taken window for, and
-// sees err after that. The peer ignores the frame, because it does not know
-// the stream any more.
+// directions, removes the stream from the session, and wakes the goroutines
+// that wait in Read and a Write that waits for window. It does not lock
+// sendLock: a Write holds sendLock while it waits, and the receive goroutine
+// must not wait for it. A Write that waits for the connection still sends the
+// frame that it has taken window for, and sees writeErr after that. The peer
+// ignores the frame, because it does not know the stream any more.
 //
-// After Close it changes nothing: the first of the two sets err, and Close has
-// done the other steps. After the end of the session it changes nothing: see
-// deliver.
+// If no FIN came before the RST, data can be missing, so receiveRST drops the
+// data that no Read took. After a FIN all the data is there, and it stays.
+//
+// After Close it changes nothing: the first of the two sets writeErr, and
+// Close has done the other steps. After the end of the session it changes
+// nothing: see deliver.
 func (st *Stream) receiveRST() {
 	st.stateLock.Lock()
 	if st.session.isEnded() {
@@ -291,13 +297,16 @@ func (st *Stream) receiveRST() {
 		return
 	}
 
-	if st.err != nil {
+	if st.writeErr != nil {
 		st.stateLock.Unlock()
 		return
 	}
 
-	st.err = ErrStreamReset
-	st.buf = bytes.Buffer{}
+	st.writeErr = ErrStreamReset
+	if st.readErr == nil {
+		st.readErr = ErrStreamReset
+		st.buf = bytes.Buffer{}
+	}
 	st.cond.Broadcast()
 	st.stateLock.Unlock()
 
@@ -371,7 +380,8 @@ func (st *Stream) receiveData(r io.Reader, length uint32) error {
 // After Close on this end Read returns ErrStreamClosed, and after an RST
 // from the peer it returns ErrStreamReset. In the two cases Read does not
 // return the data that arrived before and that no Read took. A Read that
-// waits returns the error immediately.
+// waits returns the error immediately. But if the peer ended its direction
+// before the RST, no data is missing: Read returns the data and io.EOF.
 //
 // Read also tells the peer that it can send more. It writes that to the
 // connection each time the program has read half of a window, so Read can wait
@@ -413,7 +423,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 // Read. After the FIN of the peer the number is always 0. The peer sends no
 // more data, so it needs no window, and it can have closed the connection: a
 // write that fails would end the session while buf still has data. read makes
-// that decision because receivedFIN needs stateLock.
+// that decision because readErr needs stateLock.
 //
 // cond.Wait unlocks stateLock while it waits and locks it again before it
 // returns, so the checks in the loop always run with stateLock held.
@@ -422,10 +432,6 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 	defer st.stateLock.Unlock()
 
 	for {
-		if st.err != nil {
-			return 0, 0, st.err
-		}
-
 		if st.buf.Len() > 0 {
 			n, err := st.buf.Read(p)
 			if err != nil {
@@ -433,15 +439,15 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 			}
 			st.taken += uint32(n)
 			delta := uint32(0)
-			if st.taken >= windowSize/2 && !st.receivedFIN {
+			if st.taken >= windowSize/2 && st.readErr == nil {
 				delta = st.taken
 				st.receiveWindow += delta
 				st.taken = 0
 			}
 			return n, delta, nil
 		}
-		if st.receivedFIN {
-			return 0, 0, io.EOF
+		if st.readErr != nil {
+			return 0, 0, st.readErr
 		}
 		// The end of the session comes after the data and the FIN. A peer
 		// that has sent all its data and its FIN can close the connection
@@ -495,11 +501,12 @@ func (st *Stream) CloseWrite() error {
 // Close ends the stream in the two directions. After it, Read, Write and
 // CloseWrite return ErrStreamClosed, a Read that waits returns immediately,
 // and data that no Read took is dropped. Close removes the stream from the
-// session. If the peer sent an RST before Close, the three methods continue
-// to return ErrStreamReset.
+// session. If the peer sent an RST before Close, the three methods return
+// ErrStreamReset.
 //
 // Close sends an RST, so that the peer stops: Read and Write on the peer
-// fail. It sends nothing when the peer has nothing to learn: the two
+// fail. After CloseWrite only Write on the peer fails, and Read still returns
+// all the data. It sends nothing when the peer has nothing to learn: the two
 // directions ended with FIN, the peer sent an RST, or Close ran before. In
 // these cases it returns nil. It returns an error if it cannot write to the
 // connection. After the end of the session there is no connection for the
@@ -513,16 +520,20 @@ func (st *Stream) CloseWrite() error {
 // follow the RST; the peer ignores it.
 func (st *Stream) Close() error {
 	st.stateLock.Lock()
-	receivedFIN := st.receivedFIN
+	receivedFIN := st.readErr == io.EOF
 	sentFIN := st.sentFIN
-	st.buf = bytes.Buffer{}
-	if st.err != nil {
-		st.stateLock.Unlock()
-		return nil
+	ended := st.writeErr != nil
+	if !ended {
+		st.writeErr = ErrStreamClosed
 	}
-	st.err = ErrStreamClosed
+	st.readErr = st.writeErr
+	st.buf = bytes.Buffer{}
 	st.cond.Broadcast()
 	st.stateLock.Unlock()
+
+	if ended {
+		return nil
+	}
 
 	st.session.deleteStream(st.id)
 
