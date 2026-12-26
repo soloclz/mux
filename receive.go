@@ -18,9 +18,10 @@ import "io"
 func (s *Session) receive() {
 	defer s.Close()
 	ar := activityReader{r: s.conn, unansweredPings: &s.unansweredPings}
+	var hBytes [headerSize]byte
 
 	for {
-		h, err := readHeader(&ar)
+		h, err := readHeader(&ar, &hBytes)
 		if err != nil {
 			return
 		}

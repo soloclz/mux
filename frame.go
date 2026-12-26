@@ -94,13 +94,13 @@ func decodeHeader(b [headerSize]byte) (header, error) {
 	return h, nil
 }
 
-// readHeader reads the 12 bytes of one header from r and decodes them. The
-// error is that of the read or that of decodeHeader.
-func readHeader(r io.Reader) (header, error) {
-	var hBytes [headerSize]byte
-	_, err := io.ReadFull(r, hBytes[:])
+// readHeader reads the 12 bytes of one header from r into b and decodes them.
+// The caller gives b and can use it again for the next header, so readHeader
+// does not allocate. The error is that of the read or that of decodeHeader.
+func readHeader(r io.Reader, b *[headerSize]byte) (header, error) {
+	_, err := io.ReadFull(r, b[:])
 	if err != nil {
 		return header{}, err
 	}
-	return decodeHeader(hBytes)
+	return decodeHeader(*b)
 }
