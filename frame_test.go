@@ -1,7 +1,9 @@
 package mux
 
 import (
+	"bytes"
 	"errors"
+	"slices"
 	"testing"
 )
 
@@ -126,7 +128,7 @@ func TestHeaderDecodeErrors(t *testing.T) {
 //
 // go test runs it with the frames above. To try random bytes:
 //
-//	go test -fuzz FuzzDecodeHeader -fuzztime 10s ./mux
+//	go test -fuzz FuzzDecodeHeader -fuzztime 10s .
 func FuzzDecodeHeader(f *testing.F) {
 	for _, fr := range frames {
 		f.Add(fr.bytes[:])
@@ -145,3 +147,37 @@ func FuzzDecodeHeader(f *testing.F) {
 		}
 	})
 }
+
+// FuzzReceive checks two things for all bytes that a peer can send: the
+// session does not panic, and the data of a stream and the window that is
+// left are never more than the full window. The session has no goroutines
+// here, so receive returns when it has read all the bytes.
+func FuzzReceive(f *testing.F) {
+	for _, fr := range frames {
+		f.Add(fr.bytes[:])
+	}
+	// A stream from its SYN to its FIN.
+	data := header{Type: typeData, StreamID: 1, Length: 5}
+	f.Add(slices.Concat(encoded(syn(1)), encoded(data), []byte("hello"), encoded(fin(1))))
+
+	f.Fuzz(func(t *testing.T, b []byte) {
+		// The frames above use odd IDs, so the session is the server.
+		s := newSession(fuzzConn{bytes.NewReader(b)}, true)
+		if _, err := s.Open(); err != nil {
+			t.Fatal(err)
+		}
+		s.receive()
+		for id, st := range s.streams {
+			if n := st.buf.Len() + int(st.receiveWindow); n > window {
+				t.Errorf("stream %d has %d bytes of data and window, want %d at most", id, n, window)
+			}
+		}
+	})
+}
+
+// fuzzConn is a connection with a peer that sends fixed bytes and takes all
+// that the session writes.
+type fuzzConn struct{ *bytes.Reader }
+
+func (fuzzConn) Write(p []byte) (int, error) { return len(p), nil }
+func (fuzzConn) Close() error                { return nil }
