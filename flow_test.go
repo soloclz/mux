@@ -665,7 +665,8 @@ func TestRecvWindow(t *testing.T) {
 }
 
 // TestWindowUpdate checks when Read gives window back to the peer: when it
-// can give minUpdate or more, and never for bytes that Read has not taken.
+// has taken minUpdate or more. Read gives two bytes for each byte that it
+// took, until the window is maxWindow, and after that one byte.
 func TestWindowUpdate(t *testing.T) {
 	// filled returns stream 1 of a new session after the peer sent a full
 	// window of data.
@@ -713,8 +714,8 @@ func TestWindowUpdate(t *testing.T) {
 		if !bytes.Equal(got, b[:minUpdate]) {
 			t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
 		}
-		if n := granted(t, frames, 1); n != minUpdate {
-			t.Fatalf("the window updates give %d bytes, want %d", n, minUpdate)
+		if n := granted(t, frames, 1); n != 2*minUpdate {
+			t.Fatalf("the window updates give %d bytes, want %d", n, 2*minUpdate)
 		}
 		p.expectQuiet("Read returned")
 	})
@@ -727,11 +728,11 @@ func TestWindowUpdate(t *testing.T) {
 				t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
 			}
 			n := granted(t, frames, 1)
-			if n > fullWindow {
+			if n > 2*fullWindow {
 				t.Fatalf("the window updates give %d bytes, but Read took %d", n, fullWindow)
 			}
-			if fullWindow-n >= minUpdate {
-				t.Fatalf("the window updates give %d bytes after Read took %d, want all but less than %d", n, fullWindow, minUpdate)
+			if 2*fullWindow-n >= 2*minUpdate {
+				t.Fatalf("the window updates give %d bytes after Read took %d, want more than %d", n, fullWindow, 2*(fullWindow-minUpdate))
 			}
 
 			// The peer can send what the updates gave, and not one byte more.
@@ -783,12 +784,12 @@ func TestWindowUpdate(t *testing.T) {
 		expectEOF(t, st)
 	})
 	// A peer that obeys the window can send without end, as long as Read
-	// takes the data.
-	t.Run("2 MiB from a peer that obeys the window", func(t *testing.T) {
+	// takes the data. The window grows to maxWindow and not more.
+	t.Run("8 MiB from a peer that obeys the window", func(t *testing.T) {
 		conn, p := newPeer(t)
 		st := openStream(t, Client(conn), p, 1)
 
-		b := pattern(1, 2*1024*1024)
+		b := pattern(1, 8*1024*1024)
 		r := read(st, len(b), 32*1024)
 		room := fullWindow
 		for sent := 0; sent < len(b); {
@@ -798,8 +799,8 @@ func TestWindowUpdate(t *testing.T) {
 					t.Fatalf("the session sent %+v, want a window update of %d bytes or more for stream 1", h, minUpdate)
 				}
 				room += int(h.Length)
-				if room > fullWindow {
-					t.Fatalf("the session lets the peer send %d bytes, want %d at most", room, fullWindow)
+				if room > maxWindow {
+					t.Fatalf("the session lets the peer send %d bytes, want %d at most", room, maxWindow)
 				}
 				continue
 			}
@@ -808,10 +809,20 @@ func TestWindowUpdate(t *testing.T) {
 			sent += n
 			room -= n
 		}
-		got, _ := collect(p, "Read", r)
+		got, frames := collect(p, "Read", r)
 		if !bytes.Equal(got, b) {
 			t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
 		}
+		room += granted(t, frames, 1)
+		if room > maxWindow || maxWindow-room >= minUpdate {
+			t.Fatalf("the peer can send %d bytes after Read took all the data, want %d or less than %d fewer", room, maxWindow, minUpdate)
+		}
+
+		// The peer can use all of it in one frame, and then has nothing left.
+		p.writeData(1, pattern(2, room))
+		p.sync()
+		p.write(header{Type: typeData, StreamID: 1, Length: 1})
+		p.expectClosed()
 	})
 	t.Run("Read with an empty buffer", func(t *testing.T) {
 		conn, p := newPeer(t)

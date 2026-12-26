@@ -22,14 +22,15 @@
 //
 // # Memory
 //
-// The peer can make a Session hold at most 1 MiB of data for each stream, and
-// 256 KiB for a stream that waits for Accept. The number of streams that wait
-// for Accept has a limit, but the number of streams that the program has
-// accepted does not. A program that does not trust the peer must count its
-// open streams, and stop its calls to Accept or close streams when there are
-// too many.
+// The peer can make a Session hold data that the program does not read: at
+// most 1 MiB for a stream that the program never reads, and up to 4 MiB for a
+// stream that the program has read before. A stream that waits for Accept
+// holds at most 256 KiB. The number of streams that wait for Accept has a
+// limit, but the number of streams that the program has accepted does not. A
+// program that does not trust the peer must count its open streams, and stop
+// its calls to Accept or close streams when there are too many.
 //
-// A Session also keeps at most about 1.1 MiB of buffers, for any number of
+// A Session also keeps at most about 4.1 MiB of buffers, for any number of
 // streams.
 package mux
 
@@ -52,14 +53,20 @@ const sendBacklog = 64
 // until a window update changes it.
 const initialWindow = 256 * 1024
 
-// windowSize is the window that this end gives to the peer on each stream. It
-// is also the largest payload that a data frame from the peer can have,
-// because no frame can be larger than a full window. A frame with a larger
-// payload breaks the protocol.
+// windowSize is the window that this end gives to the peer on a new stream. It
+// grows while Read takes data: see maxWindowSize.
+const windowSize = 1024 * 1024
+
+// maxWindowSize is the largest window that this end gives to the peer. It is
+// also the largest payload that a data frame from the peer can have, because
+// no frame can be larger than the window. A frame with a larger payload breaks
+// the protocol.
 //
 // The peer can send at most one window on a stream for each round trip. With
-// 1 MiB that is about 10 MB/s when a round trip takes 100 ms.
-const windowSize = 1024 * 1024
+// 4 MiB that is about 40 MB/s when a round trip takes 100 ms. A larger value
+// uses more memory, and does not help a TCP connection that has the default
+// buffers of Linux: their limit is about the same.
+const maxWindowSize = 4 * 1024 * 1024
 
 // minWindowUpdate is the smallest window update that Read sends. The peer
 // cannot use the window that Read keeps back, so a large value makes a stream

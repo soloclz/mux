@@ -14,10 +14,12 @@ import (
 
 // window is the window of a stream when it opens: the session can send that
 // many bytes until the peer gives more. fullWindow is what the peer can send
-// after the SYN or the ACK of the session.
+// after the SYN or the ACK of the session. It grows to maxWindow while Read
+// takes data.
 const (
 	window     = 256 * 1024
 	fullWindow = 1024 * 1024
+	maxWindow  = 4 * 1024 * 1024
 )
 
 // pattern returns n bytes that depend on seed, so that data of one stream is

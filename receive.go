@@ -62,7 +62,7 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 	// payload. Do the check before the stream opens and before the
 	// allocation. On a window update Length is not a size, so it has no
 	// limit here.
-	if h.Type == typeData && h.Length > windowSize {
+	if h.Type == typeData && h.Length > maxWindowSize {
 		return errProtocol
 	}
 

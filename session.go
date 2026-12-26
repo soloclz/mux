@@ -46,7 +46,7 @@ type Session struct {
 
 	// readBuf is the memory that payloadBuf gives out. Only the receive
 	// goroutine uses it, so it needs no lock. It grows to the largest payload
-	// that the peer has sent, at most windowSize.
+	// that the peer has sent, at most maxWindowSize.
 	readBuf []byte
 
 	// isServer is true for a Session from Server. It does not change, so it

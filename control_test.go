@@ -443,7 +443,7 @@ func TestAcceptBacklog(t *testing.T) {
 		{"stream that the peer opened before", func(uint32) header { return syn(2) }},
 		{"ID of the wrong kind", func(id uint32) header { return syn(id + 1) }},
 		{"data frame that is too long", func(id uint32) header {
-			return header{Type: typeData, Flags: flagSYN, StreamID: id, Length: fullWindow + 1}
+			return header{Type: typeData, Flags: flagSYN, StreamID: id, Length: maxWindow + 1}
 		}},
 	}
 	for _, v := range violations {

@@ -17,8 +17,9 @@ import (
 // Each direction has a window. The peer can send 1 MiB before Read takes data;
 // after that it waits until Read takes data. Thus a stream that no goroutine
 // reads holds 1 MiB at most, and does not stop the other streams of the
-// session. Write waits in the same way when the peer does not read, but the
-// peer sets the size of that window.
+// session. The window grows to 4 MiB while Read takes data, so that a stream
+// is also fast when a round trip takes long. Write waits in the same way when
+// the peer does not read, but the peer sets the size of that window.
 //
 // A stream ends with its Session: see Session and ErrSessionClosed.
 //
@@ -79,6 +80,11 @@ type Stream struct {
 	// number: it changes when data arrives, not when Read takes data.
 	taken uint32
 
+	// fullWindow is the number of bytes that the peer can send when Read has
+	// taken all the data and given it back as window. It starts at windowSize
+	// and only grows. Read needs it to stop at maxWindowSize.
+	fullWindow uint32
+
 	// cond wakes all the goroutines that wait in Read, and a Write that waits
 	// for window. Its lock is stateLock. Each change that such a goroutine
 	// waits for comes with a Broadcast, also the end of the session. The
@@ -99,7 +105,7 @@ type Stream struct {
 // each direction. The caller adds it to streams. cond needs the address of
 // stateLock, so the Stream exists before cond gets its lock.
 func newStream(id uint32, s *Session) *Stream {
-	stream := Stream{id: id, session: s, sendWindow: initialWindow, receiveWindow: initialWindow}
+	stream := Stream{id: id, session: s, sendWindow: initialWindow, receiveWindow: initialWindow, fullWindow: windowSize}
 	stream.cond.L = &stream.stateLock
 	return &stream
 }
@@ -425,6 +431,10 @@ func (st *Stream) Read(p []byte) (int, error) {
 // write that fails would end the session while buf still has data. read makes
 // that decision because readErr needs stateLock.
 //
+// Each window update also makes the window larger, by the number of bytes that
+// Read took, until it is maxWindowSize. A stream that no goroutine reads keeps
+// its small window, so it uses less memory.
+//
 // cond.Wait unlocks stateLock while it waits and locks it again before it
 // returns, so the checks in the loop always run with stateLock held.
 func (st *Stream) read(p []byte) (int, uint32, error) {
@@ -440,7 +450,9 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 			st.taken += uint32(n)
 			delta := uint32(0)
 			if st.taken >= minWindowUpdate && st.readErr == nil {
-				delta = st.taken
+				grow := min(st.taken, maxWindowSize-st.fullWindow)
+				st.fullWindow += grow
+				delta = st.taken + grow
 				st.receiveWindow += delta
 				st.taken = 0
 			}
