@@ -10,20 +10,27 @@ package mux
 // If the write fails, writeFrame ends the session and returns the error of
 // the write. A part of the frame can be on the connection, and then the peer
 // cannot find the start of the next frame. The other streams must also learn
-// that the connection is of no use. Close does not lock writeLock, so
-// writeFrame can call it with writeLock held.
+// that the connection is of no use. Close locks neither writeLock nor
+// largeFrameLock, so writeFrame can call it with the two held.
 //
 // After the session has ended, writeFrame writes nothing and returns
 // ErrSessionClosed. The session has called Close on conn, and io.WriteCloser
 // does not say what Write does after Close. writeFrame calls isEnded two
-// times. The first check is before writeLock: another frame can hold
-// writeLock while it waits for the peer, and a frame that cannot go out must
-// not wait for it. The second check is after writeLock: the session can end
-// while writeFrame waits for the lock. The checks do not stop a write that
-// is in progress when the session ends. That write fails when conn closes.
+// times. The first check is before the locks: another frame can hold them
+// while it waits for the peer, and a frame that cannot go out must not wait
+// for it. The second check is after the locks: the session can end while
+// writeFrame waits for them. The checks do not stop a write that is in
+// progress when the session ends. That write fails when conn closes.
 func (s *Session) writeFrame(h header, p []byte) error {
 	if s.isEnded() {
 		return ErrSessionClosed
+	}
+
+	// Hold largeFrameLock until the frame is out. If not, the next large frame
+	// would wait for writeLock too, before a small frame that comes now.
+	if len(p) > maxSmallPayload {
+		s.largeFrameLock <- struct{}{}
+		defer func() { <-s.largeFrameLock }()
 	}
 
 	s.writeLock <- struct{}{}

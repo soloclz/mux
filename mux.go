@@ -69,10 +69,16 @@ const minWindowUpdate = windowSize / 8
 
 // maxSendPayload is the largest payload that Write puts in one data frame.
 // While a frame goes out, no other stream can write to the connection, so a
-// small frame lets the other streams send sooner. It is the size of the
+// lower limit lets the other streams send sooner. It is the size of the
 // buffer of io.Copy: one Write of a relay is one frame. The header is not part
 // of it, and it is no limit for the frames of the peer.
 const maxSendPayload = 32 * 1024
+
+// maxSmallPayload is the largest payload of a small frame. A small frame does
+// not wait for all the large ones: see largeFrameLock. With its header it fits
+// in one TCP segment on most networks, so it takes almost no time from the
+// other frames.
+const maxSmallPayload = 1024
 
 var (
 	// ErrWriteClosed is the error of a Write on a stream after CloseWrite.

@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -518,6 +520,50 @@ func TestWriteTurns(t *testing.T) {
 	if turns < total/2 {
 		t.Errorf("the stream changed %d times in %d frames, want %d or more", turns, total, total/2)
 	}
+}
+
+// TestSmallFrameTurn checks that a small frame waits for one large frame at
+// most. It also checks that small frames do not pass a large frame that waits
+// for writeLock: if they did, a flow of small frames could stop it forever.
+func TestSmallFrameTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, p := newPeer(t)
+		s := Client(conn)
+		var streams []*Stream
+		for id := uint32(1); id < 10; id += 2 {
+			streams = append(streams, openStream(t, s, p, id))
+		}
+		// write sends one frame of n bytes on the next stream. It returns
+		// when that Write and all the others wait.
+		write := func(n int) {
+			startWrite(streams[0], make([]byte, n))
+			streams = streams[1:]
+			synctest.Wait()
+		}
+		var got []uint32
+		next := func() {
+			h := p.read()
+			p.readPayload(h.Length)
+			got = append(got, h.Length)
+			synctest.Wait()
+		}
+
+		write(frameMax)
+		write(frameMax)
+		write(frameMax)
+		write(1024)
+		next()
+		// The frame of 1024 bytes is on the connection, and one large frame
+		// waits behind it.
+		write(1)
+		for range 4 {
+			next()
+		}
+		want := []uint32{frameMax, 1024, frameMax, 1, frameMax}
+		if !slices.Equal(got, want) {
+			t.Errorf("the session sent frames of %d bytes, want %d", got, want)
+		}
+	})
 }
 
 // TestStreamsConcurrent moves 100 KiB in each direction on eight streams at

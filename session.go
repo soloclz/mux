@@ -79,13 +79,22 @@ type Session struct {
 
 	// writeLock lets only one Write to conn run at a time. A goroutine holds
 	// it while its element is in the channel. The goroutines that wait for it
-	// get it in order, so the streams take turns. With a sync.Mutex, a stream
-	// that sends much data would lock it again before the others.
+	// get it in order, so each frame gets its turn. With a sync.Mutex, a
+	// goroutine that comes later can lock it before them.
 	//
 	// Only writeFrame locks it. The receive goroutine must not lock writeLock:
 	// a Write can wait until the peer reads, and then the session would stop
 	// reading while the peer waits in the same way.
 	writeLock chan struct{}
+
+	// largeFrameLock lets only one large frame at a time wait for writeLock or
+	// go out. The other large frames wait here, so a small frame waits for one
+	// of them at most. The streams that send much data get the lock in order
+	// and take turns. A large frame has a payload of more than
+	// maxSmallPayload.
+	//
+	// Only writeFrame locks it, always before writeLock.
+	largeFrameLock chan struct{}
 
 	// writeBuf holds the frame that writeFrame writes to conn. writeLock
 	// protects it. It keeps its memory for the next frame, so writeFrame does
@@ -167,6 +176,7 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		sendQueue:       make(chan header, sendBacklog),
 		openSlots:       make(chan struct{}, acceptBacklog),
 		writeLock:       make(chan struct{}, 1),
+		largeFrameLock:  make(chan struct{}, 1),
 		conn:            conn,
 		nextStreamID:    nextStreamID,
 		isServer:        isServer,
@@ -317,7 +327,8 @@ func (s *Session) Close() error {
 	// The session also calls Close: receive does when a read fails, the peer
 	// breaks the protocol or sendQueue is full, keepAlive does when the peer
 	// does not answer, and writeFrame does when a write fails. writeFrame holds
-	// writeLock at that time, so Close must not lock it.
+	// writeLock at that time, and can hold largeFrameLock, so Close must not
+	// lock them.
 	s.closeOnce.Do(func() {
 		// The list of the streams and the close of closedEvent are one step
 		// with streamsLock held, so each stream of Open is in the list or
