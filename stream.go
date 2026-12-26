@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"sync"
+	"time"
 )
 
 // Stream is one stream of a Session. It carries bytes in the two directions,
@@ -17,9 +18,10 @@ import (
 // Each direction has a window. The peer can send 1 MiB before Read takes data;
 // after that it waits until Read takes data. Thus a stream that no goroutine
 // reads holds 1 MiB at most, and does not stop the other streams of the
-// session. The window grows to 4 MiB while Read takes data, so that a stream
-// is also fast when a round trip takes long. Write waits in the same way when
-// the peer does not read, but the peer sets the size of that window.
+// session. The window grows, to 4 MiB at most, when it is too small for the
+// network, so that a stream is also fast when a round trip takes long. Write
+// waits in the same way when the peer does not read, but the peer sets the
+// size of that window.
 //
 // A stream ends with its Session: see Session and ErrSessionClosed.
 //
@@ -70,20 +72,18 @@ type Stream struct {
 	// it.
 	sendWindow uint32
 
-	// receiveWindow is the number of bytes that the peer can send. A data
-	// frame from the peer decreases it when the header of the frame arrives.
-	// Read increases it when it gives window back to the peer.
-	receiveWindow uint32
-
-	// taken is the number of bytes that Read took from buf and that Read has
-	// not given back to the peer as window. receiveWindow cannot show this
-	// number: it changes when data arrives, not when Read takes data.
+	// taken is the number of bytes that Read took from buf and has not
+	// given back to the peer as window.
 	taken uint32
 
-	// fullWindow is the number of bytes that the peer can send when Read has
-	// taken all the data and given it back as window. It starts at windowSize
-	// and only grows. Read needs it to stop at maxWindowSize.
+	// fullWindow is the size of the window that this end gives to the peer.
+	// The peer can send the part that buf and taken do not use.
 	fullWindow uint32
+
+	// lapBytes is the number of bytes that Read has given back in this lap,
+	// and lapStartAt is the start of the lap: see growAfterLapLocked.
+	lapBytes   uint32
+	lapStartAt time.Time
 
 	// cond wakes all the goroutines that wait in Read, and a Write that waits
 	// for window. Its lock is stateLock. Each change that such a goroutine
@@ -105,7 +105,7 @@ type Stream struct {
 // each direction. The caller adds it to streams. cond needs the address of
 // stateLock, so the Stream exists before cond gets its lock.
 func newStream(id uint32, s *Session) *Stream {
-	stream := Stream{id: id, session: s, sendWindow: initialWindow, receiveWindow: initialWindow, fullWindow: windowSize}
+	stream := Stream{id: id, session: s, sendWindow: initialWindow, fullWindow: initialWindow}
 	stream.cond.L = &stream.stateLock
 	return &stream
 }
@@ -120,8 +120,8 @@ func (st *Stream) wake() {
 	st.stateLock.Unlock()
 }
 
-// growReceiveWindow raises the receive window from initialWindow to
-// windowSize and returns the number of bytes that it added. The caller must
+// growReceiveWindow raises fullWindow from initialWindow to windowSize for a
+// new stream and returns the number of bytes that it added. The caller must
 // tell the peer that number after this, not before: the peer can send the
 // bytes as soon as it knows.
 func (st *Stream) growReceiveWindow() uint32 {
@@ -129,7 +129,7 @@ func (st *Stream) growReceiveWindow() uint32 {
 	defer st.stateLock.Unlock()
 
 	extra := uint32(windowSize - initialWindow)
-	st.receiveWindow += extra
+	st.fullWindow += extra
 	return extra
 }
 
@@ -238,8 +238,7 @@ func (st *Stream) writeErrLocked() error {
 }
 
 // deliver adds p, which arrived from the peer, to buf and wakes the
-// goroutines that wait in Read. useReceiveWindow has taken the bytes of p
-// from the receive window before.
+// goroutines that wait in Read. The caller has asked fitsWindow before.
 //
 // The peer must not send data after its FIN. deliver drops such data: Read
 // can have returned io.EOF, and after that it must not return data. It also
@@ -331,19 +330,14 @@ func (st *Stream) addSendWindow(n uint32) {
 	st.cond.Broadcast()
 }
 
-// useReceiveWindow takes n bytes, the size of the payload of a data frame
-// from the peer, from receiveWindow. It returns false and takes nothing if
-// the peer has fewer than n bytes of window: the peer broke the protocol.
-// receiveData calls it before it reads the payload.
-func (st *Stream) useReceiveWindow(n uint32) bool {
+// fitsWindow reports whether a payload of n bytes from the peer fits in the
+// window next to the bytes that use it already. If it does not, the peer
+// broke the protocol. A payload that deliver drops uses no window.
+func (st *Stream) fitsWindow(n uint32) bool {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
 
-	if n > st.receiveWindow {
-		return false
-	}
-	st.receiveWindow -= n
-	return true
+	return uint32(st.buf.Len())+st.taken+n <= st.fullWindow
 }
 
 // receiveData handles the payload of a data frame from the peer. length is the
@@ -357,7 +351,7 @@ func (st *Stream) useReceiveWindow(n uint32) bool {
 // long time to arrive, and Read, Write and Close of the stream lock stateLock.
 // Thus the stream can end during the read, and then deliver drops the payload.
 func (st *Stream) receiveData(r io.Reader, length uint32) error {
-	if !st.useReceiveWindow(length) {
+	if !st.fitsWindow(length) {
 		return errProtocol
 	}
 
@@ -410,8 +404,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 
 	// The write is here and not in read, because read holds stateLock and a
 	// write can wait for the peer. Read does not return the error of the
-	// write: the bytes in p are good, and more data can be in buf. writeFrame
-	// has ended the session, so read reports that when buf is empty.
+	// write: the bytes in p are good, and more data can be in buf.
+	// writeFrame has ended the session, so read reports that when buf is
+	// empty.
 	if delta > 0 {
 		h := header{Type: typeWindowUpdate, StreamID: st.id, Length: delta}
 		st.session.writeFrame(h, nil)
@@ -422,18 +417,14 @@ func (st *Stream) Read(p []byte) (int, error) {
 // read is the part of Read that needs stateLock. It returns the number of
 // bytes that it copied into p. It also returns the number of bytes of window
 // that Read must give to the peer, which is 0 when no window update is due.
-// read adds that number to receiveWindow before it returns, because the peer
-// can send the bytes as soon as it gets the window update.
+// read counts that window as free before it returns, because the peer can
+// send the bytes as soon as it gets the window update.
 //
 // One window update for minWindowUpdate or more costs less than one for each
 // Read. After the FIN of the peer the number is always 0. The peer sends no
 // more data, so it needs no window, and it can have closed the connection: a
-// write that fails would end the session while buf still has data. read makes
-// that decision because readErr needs stateLock.
-//
-// Each window update also makes the window larger, by the number of bytes that
-// Read took, until it is maxWindowSize. A stream that no goroutine reads keeps
-// its small window, so it uses less memory.
+// write that fails would end the session while buf still has data. read
+// makes that decision because readErr needs stateLock.
 //
 // cond.Wait unlocks stateLock while it waits and locks it again before it
 // returns, so the checks in the loop always run with stateLock held.
@@ -450,10 +441,7 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 			st.taken += uint32(n)
 			delta := uint32(0)
 			if st.taken >= minWindowUpdate && st.readErr == nil {
-				grow := min(st.taken, maxWindowSize-st.fullWindow)
-				st.fullWindow += grow
-				delta = st.taken + grow
-				st.receiveWindow += delta
+				delta = st.taken + st.growAfterLapLocked()
 				st.taken = 0
 			}
 			return n, delta, nil
@@ -469,6 +457,35 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 		}
 		st.cond.Wait()
 	}
+}
+
+// growAfterLapLocked doubles the window, up to maxWindowSize, when it can be
+// too small, and returns the number of bytes that it added. The caller must
+// hold stateLock.
+//
+// A lap is the time in which Read gives back one full window. Window needs one
+// round trip to come back as data, so after a lap of about that time the
+// window can be the limit. After a longer lap something else is slow, and more
+// window would only make a queue. The first lap has no start and looks long.
+func (st *Stream) growAfterLapLocked() uint32 {
+	st.lapBytes += st.taken
+	if st.lapBytes < st.fullWindow {
+		return 0
+	}
+
+	now := time.Now()
+	lapTime := now.Sub(st.lapStartAt)
+	st.lapStartAt = now
+	st.lapBytes = 0
+
+	rtt := time.Duration(st.session.rtt.Load())
+	if lapTime >= rtt*3/2 {
+		return 0
+	}
+
+	grow := min(st.fullWindow, maxWindowSize-st.fullWindow)
+	st.fullWindow += grow
+	return grow
 }
 
 // CloseWrite tells the peer that this end sends no more data: the peer reads

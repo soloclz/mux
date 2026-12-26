@@ -54,7 +54,7 @@ const sendBacklog = 64
 const initialWindow = 256 * 1024
 
 // windowSize is the window that this end gives to the peer on a new stream. It
-// grows while Read takes data: see maxWindowSize.
+// can grow to maxWindowSize: see growAfterLapLocked.
 const windowSize = 1024 * 1024
 
 // maxWindowSize is the largest window that this end gives to the peer. It is
