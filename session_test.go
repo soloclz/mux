@@ -19,23 +19,34 @@ const wait = 2 * time.Second
 // quiet is how long a test listens to make sure that no frame arrives.
 const quiet = 50 * time.Millisecond
 
-// Frame headers as hashicorp/yamux and libp2p/go-yamux write them, captured from
-// the wire.
+// The frame headers that the session sends to open and to accept a stream, as
+// hashicorp/yamux writes them with a window of 1 MiB, captured from the wire.
+// The length is the window above 256 KiB.
 var (
-	synStream1 = [headerSize]byte{0, 1, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0}
-	synStream2 = [headerSize]byte{0, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0}
-	ackStream1 = [headerSize]byte{0, 1, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0}
-	ackStream2 = [headerSize]byte{0, 1, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0}
+	synStream1 = [headerSize]byte{0, 1, 0, 1, 0, 0, 0, 1, 0, 0x0c, 0, 0}
+	synStream2 = [headerSize]byte{0, 1, 0, 1, 0, 0, 0, 2, 0, 0x0c, 0, 0}
+	ackStream1 = [headerSize]byte{0, 1, 0, 2, 0, 0, 0, 1, 0, 0x0c, 0, 0}
+	ackStream2 = [headerSize]byte{0, 1, 0, 2, 0, 0, 0, 2, 0, 0x0c, 0, 0}
 )
 
-// syn returns the header that opens stream id.
+// syn returns the header with which the peer opens stream id.
 func syn(id uint32) header {
 	return header{Type: typeWindowUpdate, Flags: flagSYN, StreamID: id}
 }
 
-// ack returns the header that accepts stream id.
+// ack returns the header with which the peer accepts stream id.
 func ack(id uint32) header {
 	return header{Type: typeWindowUpdate, Flags: flagACK, StreamID: id}
+}
+
+// sentSYN returns the header with which the session opens stream id.
+func sentSYN(id uint32) header {
+	return header{Type: typeWindowUpdate, Flags: flagSYN, StreamID: id, Length: fullWindow - window}
+}
+
+// sentACK returns the header with which the session accepts stream id.
+func sentACK(id uint32) header {
+	return header{Type: typeWindowUpdate, Flags: flagACK, StreamID: id, Length: fullWindow - window}
 }
 
 // exclusiveConn records two things that an io.ReadWriteCloser does not
@@ -275,7 +286,7 @@ func TestOpen(t *testing.T) {
 
 			for i := range uint32(3) {
 				open := start(s.Open)
-				if got, want := p.read(), syn(r.ownID+2+2*i); got != want {
+				if got, want := p.read(), sentSYN(r.ownID+2+2*i); got != want {
 					t.Fatalf("Open sent %+v, want %+v", got, want)
 				}
 				awaitStream(t, "Open", open)
@@ -298,8 +309,8 @@ func TestOpenConcurrent(t *testing.T) {
 	var got, want []uint32
 	for i := range uint32(n) {
 		h := p.read()
-		if h.Type != typeWindowUpdate || h.Flags != flagSYN || h.Length != 0 {
-			t.Fatalf("Open sent %+v, want a window update with SYN and length 0", h)
+		if h != sentSYN(h.StreamID) {
+			t.Fatalf("Open sent %+v, want %+v", h, sentSYN(h.StreamID))
 		}
 		got = append(got, h.StreamID)
 		want = append(want, 1+2*i)
@@ -379,7 +390,7 @@ func TestAcceptSYNWithWindow(t *testing.T) {
 
 	p.write(syn(4))
 	accept = start(s.Accept)
-	if got, want := p.read(), ack(4); got != want {
+	if got, want := p.read(), sentACK(4); got != want {
 		t.Fatalf("Accept sent %+v, want %+v", got, want)
 	}
 	awaitStream(t, "Accept", accept)
@@ -398,7 +409,7 @@ func TestAcceptQueue(t *testing.T) {
 	}
 	for i := range uint32(n) {
 		accept := start(s.Accept)
-		if got, want := p.read(), ack(2+2*i); got != want {
+		if got, want := p.read(), sentACK(2+2*i); got != want {
 			t.Fatalf("Accept number %d sent %+v, want %+v", i+1, got, want)
 		}
 		awaitStream(t, "Accept", accept)

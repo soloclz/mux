@@ -221,7 +221,7 @@ func endWhileWriting(t *testing.T, end func(*Stream) error, mark header, stopped
 		received, sawMark := 0, false
 		for {
 			h := p.read()
-			if h == syn(3) {
+			if h == sentSYN(3) {
 				break
 			}
 			isData := h.Type == typeData && h.StreamID == 1 && h.Flags == 0 && h.Length > 0

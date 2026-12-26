@@ -44,10 +44,11 @@ peer reads `io.EOF` and can still reply. `Close` ends the two directions. Call
 
 - The package does not encrypt or authenticate. Do that in the connection, for
   example with TLS.
-- Each stream can hold 256 KiB of data from the peer, and the number of streams
+- Each stream can hold 1 MiB of data from the peer, and the number of streams
   that you accept has no limit. Count them if you do not trust the peer.
-- Each session also keeps at most about 300 KiB of buffers.
-- A stream moves at most 256 KiB for each round trip of the network.
+- Each session also keeps at most about 1.1 MiB of buffers.
+- A stream moves at most 1 MiB for each round trip of the network, or less if
+  the peer gives a smaller window.
 
 ## License
 

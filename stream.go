@@ -14,11 +14,11 @@ import (
 // program does not use any more must get a Close, also after CloseWrite and
 // io.EOF: Close is what removes the stream from its Session.
 //
-// Each direction has a window of 256 KiB. The peer can send that many bytes
-// before Read takes data; after that it waits until Read takes data. Thus a
-// stream that no goroutine reads holds 256 KiB at most, and does not stop the
-// other streams of the session. Write waits in the same way when the peer
-// does not read.
+// Each direction has a window. The peer can send 1 MiB before Read takes data;
+// after that it waits until Read takes data. Thus a stream that no goroutine
+// reads holds 1 MiB at most, and does not stop the other streams of the
+// session. Write waits in the same way when the peer does not read, but the
+// peer sets the size of that window.
 //
 // A stream ends with its Session: see Session and ErrSessionClosed.
 //

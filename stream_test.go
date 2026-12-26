@@ -10,10 +10,13 @@ import (
 	"time"
 )
 
-// window is the number of bytes that the peer can send on a stream before it
-// must wait for a window update. No test in this file sends more than that on
-// one stream in one direction.
-const window = 256 * 1024
+// window is the window of a stream when it opens: the session can send that
+// many bytes until the peer gives more. fullWindow is what the peer can send
+// after the SYN or the ACK of the session.
+const (
+	window     = 256 * 1024
+	fullWindow = 1024 * 1024
+)
 
 // pattern returns n bytes that depend on seed, so that data of one stream is
 // different from data of another.
@@ -76,7 +79,7 @@ func (p *peer) readData(id uint32, n int) []byte {
 func openStream(t *testing.T, s *Session, p *peer, id uint32) *Stream {
 	t.Helper()
 	open := start(s.Open)
-	if got, want := p.read(), syn(id); got != want {
+	if got, want := p.read(), sentSYN(id); got != want {
 		t.Fatalf("Open sent %+v, want %+v", got, want)
 	}
 	return awaitStream(t, "Open", open)
@@ -87,7 +90,7 @@ func acceptStream(t *testing.T, s *Session, p *peer, id uint32) *Stream {
 	t.Helper()
 	p.write(syn(id))
 	accept := start(s.Accept)
-	if got, want := p.read(), ack(id); got != want {
+	if got, want := p.read(), sentACK(id); got != want {
 		t.Fatalf("Accept sent %+v, want %+v", got, want)
 	}
 	return awaitStream(t, "Accept", accept)
@@ -321,7 +324,7 @@ func TestRead(t *testing.T) {
 		conn, p := newPeer(t)
 		st := openStream(t, Client(conn), p, 1)
 
-		b := pattern(1, window)
+		b := pattern(1, fullWindow)
 		p.writeData(1, b)
 		// Read gives window back to the peer when it has taken enough, so
 		// the peer must read while Read runs.
@@ -409,7 +412,7 @@ func TestDataProtocolError(t *testing.T) {
 		{"window update for stream 0", [headerSize]byte{0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10}},
 		// The peer sends only the header. A session that waits for the payload,
 		// or that allocates memory for it first, does not pass.
-		{"data frame of one byte more than the window", [headerSize]byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0x04, 0, 0x01}},
+		{"data frame of one byte more than the window", [headerSize]byte{0, 0, 0, 0, 0, 0, 0, 1, 0, 0x10, 0, 0x01}},
 		{"data frame of 4 GiB", [headerSize]byte{0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0xff, 0xff, 0xff}},
 	}
 	for _, c := range cases {

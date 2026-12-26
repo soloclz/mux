@@ -34,7 +34,7 @@ func (p *peer) acceptAll() func() []uint32 {
 				return
 			}
 			h, err := decodeHeader(b)
-			if err != nil || h != syn(h.StreamID) {
+			if err != nil || h != sentSYN(h.StreamID) {
 				p.t.Errorf("the session sent % x (err: %v), want only frames that open a stream", b, err)
 				return
 			}

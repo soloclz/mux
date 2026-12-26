@@ -490,7 +490,7 @@ func TestSessionEnds(t *testing.T) {
 			p.writeBytes([]byte{1, 1, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0}) // version 1
 		}},
 		{"the peer sends more than the window", func(_ *Session, _ io.ReadWriteCloser, p *peer) {
-			p.write(header{Type: typeData, StreamID: 1, Length: window + 1})
+			p.write(header{Type: typeData, StreamID: 1, Length: fullWindow + 1})
 		}},
 	}
 	for _, c := range causes {
@@ -529,7 +529,7 @@ func TestSessionEnds(t *testing.T) {
 	// A peer that has sent all its data and its FIN can close the connection
 	// immediately. The stream ended in the normal way: Read returns all the
 	// data and io.EOF, not an error.
-	for _, size := range []int{5, 100 * 1024, window} {
+	for _, size := range []int{5, 100 * 1024, fullWindow} {
 		t.Run(fmt.Sprintf("%d bytes and FIN, then the peer closes the connection", size), func(t *testing.T) {
 			conn, p := newPeer(t)
 			s := Client(conn)
@@ -649,7 +649,7 @@ func TestSessionCloseNoWrite(t *testing.T) {
 		s := Client(conn)
 		st := openStream(t, s, p, 1)
 
-		data := pattern(1, window)
+		data := pattern(1, fullWindow)
 		p.writeData(1, data)
 		p.sync()
 		closeSession(t, s)
@@ -700,7 +700,7 @@ func TestSessionCloseNoWait(t *testing.T) {
 	})
 	// Read has a window update to send when it has taken half of the window.
 	t.Run("Read that takes a full window", func(t *testing.T) {
-		data := pattern(3, window)
+		data := pattern(3, fullWindow)
 		st := setup(t, func(p *peer) {
 			p.writeData(3, data)
 			p.sync()
@@ -867,7 +867,7 @@ func TestWriteFails(t *testing.T) {
 		idle := openStream(t, s, p, 3)
 		r := startRead(idle, 16)
 
-		data := pattern(1, window)
+		data := pattern(1, fullWindow)
 		p.writeData(1, data)
 		p.sync()
 		conn.broken.Store(true)
@@ -900,7 +900,7 @@ func TestWriteFails(t *testing.T) {
 		s := Client(conn)
 		st := openStream(t, s, p, 1)
 
-		data := pattern(1, window)
+		data := pattern(1, fullWindow)
 		p.writeData(1, data)
 		p.conn.Close()
 

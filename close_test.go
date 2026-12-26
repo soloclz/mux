@@ -230,7 +230,7 @@ func TestCloseWhileFINArrives(t *testing.T) {
 		if h == rst(1) {
 			h = p.read()
 		}
-		if h != syn(3) {
+		if h != sentSYN(3) {
 			t.Fatalf("the session sent frame %+v, want the RST of stream 1 or nothing, then the SYN of stream 3", h)
 		}
 		awaitStream(t, "Open", o)
@@ -953,7 +953,7 @@ func TestBufferReleased(t *testing.T) {
 		p.sync()
 
 		accept := start(s.Accept)
-		p.expectFrame(ack(2))
+		p.expectFrame(sentACK(2))
 		expectReleased(t, awaitStream(t, "Accept", accept))
 	})
 	// The payload arrives after the RST in the same frame has ended the

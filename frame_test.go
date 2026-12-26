@@ -150,8 +150,8 @@ func FuzzDecodeHeader(f *testing.F) {
 
 // FuzzReceive checks two things for all bytes that a peer can send: the
 // session does not panic, and the data of a stream and the window that is
-// left are never more than the full window. The session has no goroutines
-// here, so receive returns when it has read all the bytes.
+// left are never more than the window that the session gave. The session has
+// no goroutines here, so receive returns when it has read all the bytes.
 func FuzzReceive(f *testing.F) {
 	for _, fr := range frames {
 		f.Add(fr.bytes[:])
@@ -168,8 +168,14 @@ func FuzzReceive(f *testing.F) {
 		}
 		s.receive()
 		for id, st := range s.streams {
-			if n := st.buf.Len() + int(st.receiveWindow); n > window {
-				t.Errorf("stream %d has %d bytes of data and window, want %d at most", id, n, window)
+			// No Accept has taken the streams of the peer, so only the stream
+			// from Open has the full window.
+			limit := window
+			if id == 2 {
+				limit = fullWindow
+			}
+			if n := st.buf.Len() + int(st.receiveWindow); n > limit {
+				t.Errorf("stream %d has %d bytes of data and window, want %d at most", id, n, limit)
 			}
 		}
 	})

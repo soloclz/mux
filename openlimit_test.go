@@ -190,7 +190,7 @@ func TestOpenContinues(t *testing.T) {
 		}
 		waiting(t, "Open with 256 streams that have no answer", opens...)
 
-		want := map[header]bool{syn(afterFill): true, syn(afterFill + 2): true, syn(afterFill + 4): true}
+		want := map[header]bool{sentSYN(afterFill): true, sentSYN(afterFill + 2): true, sentSYN(afterFill + 4): true}
 		for _, answer := range []header{ack(5), rst(1), ack(3)} {
 			p.write(answer)
 			got := p.read()
@@ -215,7 +215,7 @@ func TestOpenContinues(t *testing.T) {
 		const last = afterFill - 2
 		conn.hold.Store(true)
 		open := start(s.Open)
-		p.expectFrame(syn(last))
+		p.expectFrame(sentSYN(last))
 		p.write(ack(last))
 		p.sync()
 		conn.hold.Store(false)

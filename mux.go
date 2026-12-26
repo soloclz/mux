@@ -21,13 +21,14 @@
 //
 // # Memory
 //
-// The peer can make a Session hold at most 256 KiB of data for each stream. The
-// number of streams that wait for Accept has a limit, but the number of streams
-// that the program has accepted does not. A program that does not trust the
-// peer must count its open streams, and stop its calls to Accept or close
-// streams when there are too many.
+// The peer can make a Session hold at most 1 MiB of data for each stream, and
+// 256 KiB for a stream that waits for Accept. The number of streams that wait
+// for Accept has a limit, but the number of streams that the program has
+// accepted does not. A program that does not trust the peer must count its
+// open streams, and stop its calls to Accept or close streams when there are
+// too many.
 //
-// A Session also keeps at most about 300 KiB of buffers, for any number of
+// A Session also keeps at most about 1.1 MiB of buffers, for any number of
 // streams.
 package mux
 
@@ -54,7 +55,10 @@ const initialWindow = 256 * 1024
 // is also the largest payload that a data frame from the peer can have,
 // because no frame can be larger than a full window. A frame with a larger
 // payload breaks the protocol.
-const windowSize = 256 * 1024
+//
+// The peer can send at most one window on a stream for each round trip. With
+// 1 MiB that is about 10 MB/s when a round trip takes 100 ms.
+const windowSize = 1024 * 1024
 
 // maxSendPayload is the largest payload that Write puts in one data frame.
 // While a frame goes out, no other stream can write to the connection, so a

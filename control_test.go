@@ -149,7 +149,7 @@ func TestPingNoWait(t *testing.T) {
 		next, sawSYN := uint32(0), false
 		for range 5 {
 			switch got := p.read(); {
-			case got == syn(1) && !sawSYN:
+			case got == sentSYN(1) && !sawSYN:
 				sawSYN = true
 			case got == pingReply(next):
 				next++
@@ -258,7 +258,7 @@ func TestAcceptBacklog(t *testing.T) {
 		// The session continues, and Accept returns the streams that were
 		// in the queue.
 		accept := start(s.Accept)
-		p.expectFrame(ack(2))
+		p.expectFrame(sentACK(2))
 		awaitStream(t, "Accept", accept)
 	})
 	// The session must not wait until Accept makes room.
@@ -288,7 +288,7 @@ func TestAcceptBacklog(t *testing.T) {
 		p.expectFrame(rst(id))
 
 		accept := start(s.Accept)
-		p.expectFrame(ack(2))
+		p.expectFrame(sentACK(2))
 		awaitStream(t, "Accept", accept)
 
 		p.write(syn(id))
@@ -296,7 +296,7 @@ func TestAcceptBacklog(t *testing.T) {
 		var last *Stream
 		for i := range uint32(acceptBacklog) {
 			accept := start(s.Accept)
-			want := ack(4 + 2*i)
+			want := sentACK(4 + 2*i)
 			if got := p.read(); got != want {
 				t.Fatalf("Accept sent %+v, want %+v", got, want)
 			}
@@ -443,7 +443,7 @@ func TestAcceptBacklog(t *testing.T) {
 		{"stream that the peer opened before", func(uint32) header { return syn(2) }},
 		{"ID of the wrong kind", func(id uint32) header { return syn(id + 1) }},
 		{"data frame that is too long", func(id uint32) header {
-			return header{Type: typeData, Flags: flagSYN, StreamID: id, Length: window + 1}
+			return header{Type: typeData, Flags: flagSYN, StreamID: id, Length: fullWindow + 1}
 		}},
 	}
 	for _, v := range violations {

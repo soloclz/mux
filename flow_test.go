@@ -13,8 +13,8 @@ import (
 // frameMax is the largest payload that Write puts in one data frame.
 const frameMax = 32 * 1024
 
-// half is the smallest window update that Read sends: half of the window.
-const half = window / 2
+// half is the smallest window update that Read sends: half of the full window.
+const half = fullWindow / 2
 
 // update returns the header that gives stream id n more bytes of window.
 func update(id uint32, n uint32) header {
@@ -557,7 +557,7 @@ func TestWindowConcurrent(t *testing.T) {
 		received, sawRST := 0, 0
 		for {
 			h := p.read()
-			if h == syn(3) {
+			if h == sentSYN(3) {
 				break
 			}
 			switch {
@@ -609,7 +609,7 @@ func TestRecvWindow(t *testing.T) {
 		conn, p := newPeer(t)
 		openStream(t, Client(conn), p, 1)
 
-		p.writeData(1, pattern(1, 200*1024))
+		p.writeData(1, pattern(1, fullWindow-56*1024))
 		p.writeData(1, pattern(2, 56*1024))
 		p.sync()
 		over(p, 1, 1)
@@ -620,13 +620,13 @@ func TestRecvWindow(t *testing.T) {
 
 		p.writeData(1, pattern(1, 100*1024))
 		p.sync()
-		over(p, 1, window-100*1024+1)
+		over(p, 1, fullWindow-100*1024+1)
 	})
 	t.Run("stream from the peer", func(t *testing.T) {
 		conn, p := newPeer(t)
 		acceptStream(t, Client(conn), p, 2)
 
-		p.writeData(2, pattern(1, window))
+		p.writeData(2, pattern(1, fullWindow))
 		p.sync()
 		over(p, 2, 1)
 	})
@@ -637,11 +637,12 @@ func TestRecvWindow(t *testing.T) {
 		openStream(t, Client(conn), p, 1)
 
 		p.write(update(1, 1000))
-		p.writeData(1, pattern(1, window))
+		p.writeData(1, pattern(1, fullWindow))
 		p.sync()
 		over(p, 1, 1)
 	})
-	// Data on the frame that opens the stream counts.
+	// Data on the frame that opens the stream counts. No Accept has taken the
+	// stream, so the peer has only the window of the start.
 	t.Run("data on the SYN", func(t *testing.T) {
 		conn, p := newPeer(t)
 		Client(conn)
@@ -656,7 +657,7 @@ func TestRecvWindow(t *testing.T) {
 		openStream(t, s, p, 1)
 		other := openStream(t, s, p, 3)
 
-		p.writeData(1, pattern(1, window))
+		p.writeData(1, pattern(1, fullWindow))
 		p.writeData(3, pattern(3, 1000))
 		expectData(t, other, pattern(3, 1000))
 		over(p, 1, 1)
@@ -673,7 +674,7 @@ func TestWindowUpdate(t *testing.T) {
 		t.Helper()
 		conn, p := newPeer(t)
 		st := openStream(t, Client(conn), p, 1)
-		b := pattern(1, window)
+		b := pattern(1, fullWindow)
 		p.writeData(1, b)
 		return st, p, b
 	}
@@ -718,20 +719,20 @@ func TestWindowUpdate(t *testing.T) {
 		}
 		p.expectQuiet("Read returned")
 	})
-	for _, size := range []int{1000, 4096, 100 * 1024, window} {
+	for _, size := range []int{1000, 4096, 100 * 1024, fullWindow} {
 		t.Run(fmt.Sprintf("Read with a buffer of %d bytes", size), func(t *testing.T) {
 			st, p, b := filled(t)
 
-			got, frames := collect(p, "Read", read(st, window, size))
+			got, frames := collect(p, "Read", read(st, fullWindow, size))
 			if !bytes.Equal(got, b) {
 				t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
 			}
 			n := granted(t, frames, 1)
-			if n > window {
-				t.Fatalf("the window updates give %d bytes, but Read took %d", n, window)
+			if n > fullWindow {
+				t.Fatalf("the window updates give %d bytes, but Read took %d", n, fullWindow)
 			}
-			if window-n >= half {
-				t.Fatalf("the window updates give %d bytes after Read took %d, want all but less than %d", n, window, half)
+			if fullWindow-n >= half {
+				t.Fatalf("the window updates give %d bytes after Read took %d, want all but less than %d", n, fullWindow, half)
 			}
 
 			// The peer can send what the updates gave, and not one byte more.
@@ -753,7 +754,7 @@ func TestWindowUpdate(t *testing.T) {
 		p.write(fin(1))
 		p.sync()
 
-		got := await(t, "Read", read(st, window, 4096))
+		got := await(t, "Read", read(st, fullWindow, 4096))
 		if !bytes.Equal(got, b) {
 			t.Fatal("Read returned bytes that are not the bytes that the peer wrote")
 		}
@@ -765,7 +766,7 @@ func TestWindowUpdate(t *testing.T) {
 	t.Run("the session takes frames while Read sends the update", func(t *testing.T) {
 		st, p, b := filled(t)
 
-		r := read(st, window, window)
+		r := read(st, fullWindow, fullWindow)
 		// One byte of the update arrived: Read is in the connection.
 		first := p.readPayload(1)
 		p.write(fin(1))
@@ -790,7 +791,7 @@ func TestWindowUpdate(t *testing.T) {
 
 		b := pattern(1, 2*1024*1024)
 		r := read(st, len(b), 32*1024)
-		room := window
+		room := fullWindow
 		for sent := 0; sent < len(b); {
 			if room == 0 {
 				h := p.read()
@@ -798,8 +799,8 @@ func TestWindowUpdate(t *testing.T) {
 					t.Fatalf("the session sent %+v, want a window update of %d bytes or more for stream 1", h, half)
 				}
 				room += int(h.Length)
-				if room > window {
-					t.Fatalf("the session lets the peer send %d bytes, want %d at most", room, window)
+				if room > fullWindow {
+					t.Fatalf("the session lets the peer send %d bytes, want %d at most", room, fullWindow)
 				}
 				continue
 			}
@@ -866,12 +867,12 @@ func TestLargeTransfer(t *testing.T) {
 					t.Fatalf("the other session got %d bytes, want the %d bytes that Write sent", len(got), len(b))
 				}
 			})
-			// Four streams, each with 1 MiB in each direction at the same
+			// Four streams, each with 2 MiB in each direction at the same
 			// time.
 			t.Run("many streams in the two directions", func(t *testing.T) {
 				client, server := c.pair(t)
 
-				const total = 1024 * 1024
+				const total = 2 * 1024 * 1024
 				var calls []<-chan result[struct{}]
 				for i := range uint32(4) {
 					x, y := streamPair(t, client, server)
@@ -916,10 +917,10 @@ func TestStalledStream(t *testing.T) {
 			busyC, busyS := streamPair(t, client, server)
 
 			// Nothing reads idleS, so this Write stops after one window.
-			stalled := startWrite(idleC, pattern(1, 1024*1024))
+			stalled := startWrite(idleC, pattern(1, 2*1024*1024))
 			waiting(t, "Write on the stream that nothing reads", stalled)
 
-			b := pattern(2, 1024*1024)
+			b := pattern(2, 2*1024*1024)
 			r := readAll(busyS)
 			writeAll(t, busyC, b)
 			closeWrite(t, busyC)
@@ -929,7 +930,7 @@ func TestStalledStream(t *testing.T) {
 			waiting(t, "Write on the stream that nothing reads", stalled)
 
 			// The reader starts: the Write goes on to the end.
-			b = pattern(1, 1024*1024)
+			b = pattern(1, 2*1024*1024)
 			if got := readFull(t, idleS, len(b)); !bytes.Equal(got, b) {
 				t.Fatal("the other session got bytes that are not the bytes that Write sent")
 			}
@@ -944,13 +945,13 @@ func TestStalledStreamClose(t *testing.T) {
 	a, b := newConnPair(t)
 	x, y := streamPair(t, Client(a), Server(b))
 
-	stalled := startWrite(x, pattern(1, 1024*1024))
+	stalled := startWrite(x, pattern(1, 2*1024*1024))
 	waiting(t, "Write on the stream that nothing reads", stalled)
 	closeStream(t, y)
 	select {
 	case r := <-stalled:
-		if !errors.Is(r.err, ErrStreamReset) || r.v > window {
-			t.Fatalf("Write returned (%d, %v), want %d bytes at most and the error %q", r.v, r.err, window, ErrStreamReset)
+		if !errors.Is(r.err, ErrStreamReset) || r.v > fullWindow {
+			t.Fatalf("Write returned (%d, %v), want %d bytes at most and the error %q", r.v, r.err, fullWindow, ErrStreamReset)
 		}
 	case <-time.After(wait):
 		t.Fatalf("Write did not return within %v after the other side closed the stream", wait)
@@ -958,8 +959,8 @@ func TestStalledStreamClose(t *testing.T) {
 }
 
 // TestRelayLarge puts two relays and a session between an app and a target,
-// as the tunnel does. The app sends 1 MiB and closes its write side, and the
-// target answers with 2 MiB.
+// as the tunnel does. The app sends 2 MiB and closes its write side, and the
+// target answers with 4 MiB.
 func TestRelayLarge(t *testing.T) {
 	for _, c := range sessionPairs {
 		t.Run(c.name, func(t *testing.T) {
@@ -978,7 +979,7 @@ func TestRelayLarge(t *testing.T) {
 			near := run(appSide, x)
 			far := run(y, targetSide)
 
-			request, reply := pattern(1, 1024*1024), pattern(2, 2*1024*1024)
+			request, reply := pattern(1, 2*1024*1024), pattern(2, 4*1024*1024)
 			sent := start(func() (struct{}, error) {
 				if _, err := app.Write(request); err != nil {
 					return struct{}{}, err
