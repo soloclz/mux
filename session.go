@@ -101,9 +101,9 @@ type Session struct {
 	// does not change.
 	firstPingAt time.Time
 
-	// rtt is the time from firstPingAt to the first reply in nanoseconds, or
-	// 0 before that reply. Later replies do not change it, because they can
-	// wait behind a lot of data.
+	// rtt is the round trip in nanoseconds, or 0 before the first reply to a
+	// ping. It can be too long, because that reply can wait behind data. Then
+	// growAfterLapLocked lowers it. Later replies do not change it.
 	rtt atomic.Int64
 }
 

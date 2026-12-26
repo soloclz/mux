@@ -376,6 +376,10 @@ func (st *Stream) growAfterLapLocked() uint32 {
 	if lapTime >= rtt*3/2 {
 		return 0
 	}
+	// A lap takes one round trip or more, so rtt was too long.
+	if lapTime < rtt {
+		st.session.rtt.Store(int64(lapTime))
+	}
 
 	grow := min(st.fullWindow, maxWindowSize-st.fullWindow)
 	st.fullWindow += grow

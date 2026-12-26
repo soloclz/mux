@@ -839,7 +839,8 @@ func TestWindowUpdate(t *testing.T) {
 
 // TestWindowGrowth checks that the window doubles after a lap of less than 1.5
 // round trips, up to maxWindow, and not after a longer one. A lap is the time
-// in which Read gives back one full window.
+// in which Read gives back one full window. A lap that is shorter than the
+// round trip that the ping measured replaces it.
 func TestWindowGrowth(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn, p := newPeer(t)
@@ -853,13 +854,14 @@ func TestWindowGrowth(t *testing.T) {
 		for i, lap := range []struct {
 			time time.Duration
 			room int
+			rtt  time.Duration
 		}{
 			// The first lap has no start, so the window does not grow.
-			{100 * time.Millisecond, fullWindow},
-			{149 * time.Millisecond, 2 * fullWindow},
-			{150 * time.Millisecond, 2 * fullWindow},
-			{149 * time.Millisecond, maxWindow},
-			{149 * time.Millisecond, maxWindow},
+			{100 * time.Millisecond, fullWindow, 100 * time.Millisecond},
+			{149 * time.Millisecond, 2 * fullWindow, 100 * time.Millisecond},
+			{150 * time.Millisecond, 2 * fullWindow, 100 * time.Millisecond},
+			{60 * time.Millisecond, maxWindow, 60 * time.Millisecond},
+			{89 * time.Millisecond, maxWindow, 60 * time.Millisecond},
 		} {
 			time.Sleep(lap.time)
 			b := pattern(uint32(i), room)
@@ -875,6 +877,9 @@ func TestWindowGrowth(t *testing.T) {
 			room = granted(t, frames, 1)
 			if room != lap.room {
 				t.Fatalf("the peer can send %d bytes after lap %d of %v, want %d", room, i+1, lap.time, lap.room)
+			}
+			if got := time.Duration(s.rtt.Load()); got != lap.rtt {
+				t.Fatalf("the round trip is %v after lap %d of %v, want %v", got, i+1, lap.time, lap.rtt)
 			}
 		}
 
