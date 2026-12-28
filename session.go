@@ -10,19 +10,14 @@ import (
 	"time"
 )
 
-// Session carries many streams over one connection. Each end of the
-// connection has a Session: one end from Client, the other from Server. Its
-// methods are safe to call from more than one goroutine at the same time.
+// Session carries many streams over one connection. Its methods are safe to
+// call from more than one goroutine at the same time.
 //
-// A Session replies to the pings of the peer, and sends a ping each 10
-// seconds. It ends when the program calls Close, when the connection fails,
-// when the peer breaks the protocol, reports an error or does not answer two
-// pings, and when more than 64 replies and pings wait for the connection.
-//
-// At the end the Session closes the connection, and each call that waits
-// returns. After that Open, Accept, and the Read, Write and CloseWrite of its
-// streams return ErrSessionClosed. To continue, make a new connection and a
-// new Session.
+// A Session sends a ping each 10 seconds. It ends when the program calls Close,
+// when the connection fails, or when the peer breaks the protocol, reports an
+// error or does not answer two pings. Then it closes the connection, and each
+// call that waits returns. To continue, make a new connection and a new
+// Session.
 type Session struct {
 	// closeOnce runs the steps in Close one time only.
 	closeOnce sync.Once
@@ -107,8 +102,8 @@ type Session struct {
 	rtt atomic.Int64
 }
 
-// Client returns a Session that uses odd stream IDs. The other end of conn
-// must use Server. The Session reads from conn, and closes conn when it ends.
+// Client returns a Session for one end of conn. The other end must use Server.
+// The Session reads from conn, and closes conn when it ends.
 func Client(conn io.ReadWriteCloser) *Session {
 	s := newSession(conn, false)
 	go s.receive()
@@ -117,8 +112,7 @@ func Client(conn io.ReadWriteCloser) *Session {
 	return s
 }
 
-// Server returns a Session that uses even stream IDs. The other end of conn
-// must use Client. In all other respects it is the same as Client.
+// Server is the same as Client, but the other end of conn must use Client.
 func Server(conn io.ReadWriteCloser) *Session {
 	s := newSession(conn, true)
 	go s.receive()
@@ -161,17 +155,11 @@ func (s *Session) deleteStream(id uint32) {
 	s.streamsLock.Unlock()
 }
 
-// Open starts a new stream and tells the peer about it. It does not wait
-// until the peer accepts the stream. If the peer refuses it, the methods of
-// the stream return ErrStreamReset.
+// Open starts a new stream. It does not wait until the peer accepts the stream.
+// If the peer refuses it, the methods of the stream return ErrStreamReset.
 //
-// At most 256 streams from Open can be without an answer. Then Open waits
-// until the peer accepts or refuses one of them. Close of a stream is not an
-// answer.
-//
-// Open returns ErrSessionClosed after the end of the session, ErrGoAway after
-// a go away of the peer, and ErrStreamsExhausted when there are no more
-// stream IDs. It also returns an error if it cannot write to the connection.
+// When 256 streams from Open wait for the peer to accept or refuse them, Open
+// waits too.
 func (s *Session) Open() (*Stream, error) {
 	select {
 	case s.openSlots <- struct{}{}:
@@ -224,16 +212,11 @@ func (s *Session) Open() (*Stream, error) {
 	return stream, nil
 }
 
-// Accept waits for the next stream that the peer opened and tells the peer
-// that it is accepted. The peer can have ended that stream with RST in the
-// meantime.
+// Accept waits for the next stream that the peer opened. An error means that
+// the session has ended.
 //
 // At most 256 streams wait for Accept. The session refuses the streams above
 // that number.
-//
-// After the end of the session Accept returns ErrSessionClosed, also when
-// streams are in the queue. It also returns an error if it cannot write to
-// the connection.
 func (s *Session) Accept() (*Stream, error) {
 	select {
 	case stream := <-s.acceptQueue:
@@ -257,9 +240,7 @@ func (s *Session) Accept() (*Stream, error) {
 // the streams are complete: a program that wants its data to arrive must wait
 // for that before it calls Close.
 //
-// Each call that waits returns, and later calls return ErrSessionClosed. Read
-// still returns the data that arrived before the end. Close always returns
-// nil, and a second call does nothing.
+// Close always returns nil, and a second call does nothing.
 func (s *Session) Close() error {
 	// writeFrame calls Close with writeLock and largeFrameLock held, so Close
 	// must not lock them.

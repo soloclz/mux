@@ -4,21 +4,13 @@
 // The connection can be any [io.ReadWriteCloser], for example a TCP connection,
 // a TLS connection or a WebSocket. One end makes a [Session] with [Client], and
 // the other end with [Server]. After that the two ends are equal: each one
-// starts streams with [Session.Open] and gets the streams of the other end from
-// [Session.Accept].
+// starts streams with [Session.Open] and gets the streams of its peer, the other
+// end, from [Session.Accept].
 //
 // A [Stream] is also an io.ReadWriteCloser. [Stream.CloseWrite] ends one
 // direction: a program can send a request, tell the peer that the request is
 // complete, and read the reply until io.EOF. [Stream.Close] ends the two
 // directions, and each stream must get a Close.
-//
-// # Terms
-//
-// The peer is the other end of the connection. FIN is the message of
-// CloseWrite: no more data comes in this direction. RST is the message of
-// Close: the stream has ended, and data can be missing if no FIN came before.
-// The window of a stream is the number of bytes that one end can send before
-// the other end reads.
 //
 // # Memory
 //
@@ -74,12 +66,12 @@ const maxSmallPayload = 1024
 var (
 	// ErrWriteClosed is the error of a Write on a stream after CloseWrite.
 	ErrWriteClosed = errors.New("mux: write on closed stream")
-	// ErrStreamClosed is the error of Read, Write and CloseWrite on a stream
-	// that this end has ended with Close.
+	// ErrStreamClosed is the error of Read, Write and CloseWrite after this
+	// end has called Close on the stream.
 	ErrStreamClosed = errors.New("mux: read/write on closed stream")
-	// ErrStreamReset is the error of Read, Write and CloseWrite on a stream
-	// that the peer has ended with RST: the peer called Close, or it refused
-	// the stream because too many streams wait for its Accept.
+	// ErrStreamReset is the error of Read, Write and CloseWrite after the peer
+	// has called Close on the stream, or has refused the stream because too
+	// many streams wait for its Accept.
 	ErrStreamReset = errors.New("mux: read/write on reset stream")
 
 	// ErrSessionClosed is the error of Open, Accept and the methods of a

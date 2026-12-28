@@ -8,19 +8,14 @@ import (
 )
 
 // Stream is one stream of a Session. It carries bytes in the two directions,
-// in order. Each direction ends separately: CloseWrite ends the direction to
-// the peer, and Read returns io.EOF when the peer has ended the other one.
-// Each stream must get a Close, also after CloseWrite and io.EOF, because
-// Close removes it from its Session.
+// in order, and each direction ends separately. Each stream must get a Close,
+// also after CloseWrite and io.EOF, because Close removes it from its Session.
 //
-// Each direction has a window. The peer can send 1 MiB before Read takes
-// data, so a stream that no goroutine reads does not stop the other streams.
-// The window grows, to 4 MiB at most, when it is too small for the network.
-// The peer sets the size of the window for Write.
+// A stream that no goroutine reads does not stop the other streams.
 //
-// A Stream has no deadlines. Close stops a Read that waits, and a Write that
-// waits for window. The methods are safe to call at the same time from
-// different goroutines.
+// A Stream has no deadlines. Close stops a Read that waits for data, and a
+// Write that waits for the peer to read. The methods are safe to call at the
+// same time from different goroutines.
 type Stream struct {
 	// id is the stream ID. It does not change.
 	id      uint32
@@ -105,14 +100,12 @@ func (st *Stream) growInitialWindow() uint32 {
 }
 
 // Write sends p to the peer. It returns when all of p is written to the
-// connection, and does not wait until the peer reads the data. When the
-// window is empty, Write waits until the peer gives more. More than one Write
-// can run at the same time: the bytes of one Write stay together.
+// connection, which can be before the peer reads it. When the peer has too much
+// data that it has not read, Write waits. More than one Write can run at the
+// same time: the bytes of one Write stay together.
 //
-// Write returns ErrStreamClosed after Close, ErrStreamReset after an RST from
-// the peer, ErrWriteClosed after CloseWrite, and ErrSessionClosed after the
-// end of the session. If the stream ends while Write runs, Write returns the
-// number of bytes that it sent and the error.
+// If the stream ends while Write runs, Write returns the number of bytes that
+// it sent and the error.
 func (st *Stream) Write(p []byte) (int, error) {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
@@ -290,14 +283,10 @@ func (st *Stream) receiveData(r io.Reader, length uint32) error {
 // Read copies data from the peer into p. It waits until at least one byte is
 // available, and can return fewer bytes than len(p).
 //
-// When the peer has ended its direction, Read returns the data that arrived
-// and then io.EOF, also if an RST came after that. After Close Read returns
-// ErrStreamClosed, and after an RST from the peer ErrStreamReset; the data
-// that no Read took is then lost. After the end of the session Read returns
-// the data that arrived and then ErrSessionClosed.
-//
-// Read also tells the peer that it can send more, so it can wait for the
-// connection.
+// After CloseWrite of the peer, Read returns the data that arrived and then
+// io.EOF. If the peer calls Close without CloseWrite, Read returns
+// ErrStreamReset, and the data that no Read took is lost. After the end of the
+// session Read returns the data that arrived and then ErrSessionClosed.
 func (st *Stream) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -388,12 +377,7 @@ func (st *Stream) growAfterLapLocked() uint32 {
 
 // CloseWrite tells the peer that this end sends no more data: the peer reads
 // the data that Write sent before, and then io.EOF. Read continues to work.
-// CloseWrite waits for a Write that is in progress. A second call does
-// nothing and returns nil.
-//
-// CloseWrite returns ErrStreamClosed after Close, ErrStreamReset after an RST
-// from the peer, and ErrSessionClosed after the end of the session, also on a
-// second call. It also returns an error if it cannot write to the connection.
+// CloseWrite waits for a Write that is in progress. A second call does nothing.
 func (st *Stream) CloseWrite() error {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
@@ -416,16 +400,11 @@ func (st *Stream) CloseWrite() error {
 	return st.session.writeFrame(h, nil)
 }
 
-// Close ends the stream in the two directions and removes it from the
-// session. After it, Read, Write and CloseWrite return ErrStreamClosed, and
-// data that no Read took is lost. A Read that waits returns immediately, and
-// also a Write that waits for window.
+// Close ends the stream in the two directions and removes it from the session.
+// Data that no Read took is lost, also on the peer. When the peer must get all
+// the data, call CloseWrite before Close.
 //
-// Close sends an RST, so Read and Write on the peer fail. After CloseWrite
-// the peer can still read all the data. Close sends nothing and returns nil
-// if the two directions have ended, if the peer sent an RST, or if Close ran
-// before. It returns an error if it cannot send the RST, and that is
-// ErrSessionClosed after the end of the session.
+// A second call does nothing and returns nil.
 func (st *Stream) Close() error {
 	st.stateLock.Lock()
 	receivedFIN := st.readErr == io.EOF
