@@ -22,16 +22,10 @@
 //
 // # Memory
 //
-// The peer can make a Session hold data that the program does not read: at
-// most 1 MiB for a stream that the program never reads, and up to 4 MiB for a
-// stream that the program has read before. A stream that waits for Accept
-// holds at most 256 KiB. The number of streams that wait for Accept has a
-// limit, but the number of streams that the program has accepted does not. A
-// program that does not trust the peer must count its open streams, and stop
-// its calls to Accept or close streams when there are too many.
-//
-// A Session also keeps at most about 4.1 MiB of buffers, for any number of
-// streams.
+// A stream can hold up to 4 MiB of data that the program has not read. The
+// number of streams that the program accepts has no limit. A program that does
+// not trust the peer must count its open streams, and stop its calls to Accept
+// or close streams when there are too many.
 package mux
 
 import "errors"
