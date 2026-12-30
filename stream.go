@@ -26,8 +26,8 @@ type Stream struct {
 	// that the receive goroutine and Close never wait long for it.
 	stateLock sync.Mutex
 	// unread holds the data that arrived and that Read has not taken yet.
-	// Close and an RST replace it with an empty one, because Reset would keep
-	// the memory.
+	// Close, an RST and releaseBuffers replace it with an empty one, because
+	// Reset would keep the memory.
 	unread bytes.Buffer
 
 	// sentFIN is true after CloseWrite.

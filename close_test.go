@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -1022,6 +1023,21 @@ func TestBufferReleased(t *testing.T) {
 		p.writeFrame(header{Type: typeData, Flags: flagRST, StreamID: 1, Length: size}, make([]byte, size))
 		p.sync()
 		expectReleased(t, st)
+	})
+	// The program keeps many streams open that have no data most of the time.
+	bubble(t, "a stream that Read has emptied", func(t *testing.T) {
+		conn, p := newPeer(t)
+		created := time.Now()
+		s := Client(conn)
+		empty, full := openStream(t, s, p, 1), openStream(t, s, p, 3)
+		fill(t, empty, p)
+		fill(t, full, p)
+		expectData(t, empty, make([]byte, size))
+
+		p.nextPing(created)
+		synctest.Wait()
+		expectReleased(t, empty)
+		expectData(t, full, make([]byte, size))
 	})
 	// The first write returns when the session has read the header and one
 	// byte of the payload, so the session has already found the stream for

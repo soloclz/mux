@@ -1,7 +1,10 @@
 package mux
 
 import (
+	"bytes"
 	"io"
+	"maps"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -31,7 +34,8 @@ func (ar *activityReader) Read(p []byte) (int, error) {
 
 // keepAlive sends a ping at each keepAliveInterval, and ends the session when
 // nothing has arrived since the last two. All data from the peer counts as an
-// answer, because the reply to a ping can wait behind a lot of data.
+// answer, because the reply to a ping can wait behind a lot of data. It also
+// calls releaseBuffers each time.
 //
 // It never writes to conn: when the network stops, a write can wait without a
 // limit, and then no goroutine would look at the time.
@@ -57,6 +61,23 @@ func (s *Session) keepAlive() {
 				s.Close()
 				return
 			}
+			s.releaseBuffers()
 		}
+	}
+}
+
+// releaseBuffers frees the memory of each stream that has no unread data. If
+// not, a stream would keep the memory of its largest burst until Close.
+func (s *Session) releaseBuffers() {
+	s.streamsLock.Lock()
+	streams := slices.Collect(maps.Values(s.streams))
+	s.streamsLock.Unlock()
+
+	for _, stream := range streams {
+		stream.stateLock.Lock()
+		if stream.unread.Len() == 0 {
+			stream.unread = bytes.Buffer{}
+		}
+		stream.stateLock.Unlock()
 	}
 }
