@@ -38,8 +38,7 @@ peer reads `io.EOF` and can still reply. `Close` ends the two directions. Call
 `Close` on each stream when you do not use it any more.
 
 When the peer must get all the data, call `CloseWrite` before `Close`. `Close`
-alone can drop data that the peer has not read. If the peer uses an older
-version or a different yamux package, also read until `io.EOF` before `Close`.
+alone can drop data that the peer has not read.
 
 [example_test.go](example_test.go) has a full client and server. The
 [package documentation](https://pkg.go.dev/github.com/soloclz/mux) has the details.
