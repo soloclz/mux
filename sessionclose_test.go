@@ -135,7 +135,7 @@ func TestSessionClose(t *testing.T) {
 		waiting(t, "Open", open)
 
 		closeSession(t, s)
-		expectFailed(t, "Open", open)
+		expectErr(t, "Open", open, ErrSessionClosed)
 		expectOneClose(t, conn)
 	})
 }

@@ -9,7 +9,7 @@ import "io"
 //
 // If the write fails, a part of the frame can be on the connection, so
 // writeFrame ends the session. After the end of the session it writes nothing
-// and returns ErrSessionClosed.
+// and returns ErrSessionClosed, also when that end stops a write.
 func (s *Session) writeFrame(h header, p []byte) error {
 	if s.isEnded() {
 		return ErrSessionClosed
@@ -38,6 +38,9 @@ func (s *Session) writeFrame(h header, p []byte) error {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
+		if s.isEnded() {
+			return ErrSessionClosed
+		}
 		s.Close()
 	}
 	return err
