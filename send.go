@@ -1,5 +1,7 @@
 package mux
 
+import "io"
+
 // writeFrame writes one frame to conn in one Write: the header h and the
 // payload p, which can be nil. All writes to conn go through it. It can wait
 // until the peer reads, so the caller must not hold streamsLock or a
@@ -31,7 +33,10 @@ func (s *Session) writeFrame(h header, p []byte) error {
 	hBytes := h.encode()
 	s.writeBuf = append(s.writeBuf[:0], hBytes[:]...)
 	s.writeBuf = append(s.writeBuf, p...)
-	_, err := s.conn.Write(s.writeBuf)
+	n, err := s.conn.Write(s.writeBuf)
+	if err == nil && n < len(s.writeBuf) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
 		s.Close()
 	}

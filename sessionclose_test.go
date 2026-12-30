@@ -803,6 +803,57 @@ func (c *brokenConn) Write(p []byte) (int, error) {
 	return c.ReadWriteCloser.Write(p)
 }
 
+// dataLimitConn returns err when it has written the given number of bytes
+// of data frames, including their headers.
+type dataLimitConn struct {
+	io.ReadWriteCloser
+	left int
+	err  error
+}
+
+func (c *dataLimitConn) Write(p []byte) (int, error) {
+	if p[1] != typeData {
+		return c.ReadWriteCloser.Write(p)
+	}
+	n, err := c.ReadWriteCloser.Write(p[:min(len(p), c.left)])
+	c.left -= n
+	if err == nil && c.left == 0 {
+		err = c.err
+	}
+	return n, err
+}
+
+// TestWriteCountOnError checks that Write counts only complete frames when the
+// connection stops in the middle of one, and that a short write without an
+// error also ends the session.
+func TestWriteCountOnError(t *testing.T) {
+	const firstFrame = headerSize + frameMax
+	for _, c := range []struct {
+		name    string
+		size    int
+		limit   int
+		err     error
+		want    int
+		wantErr error
+	}{
+		{"short write without error", 5, headerSize - 1, nil, 0, io.ErrShortWrite},
+		{"header only", 5, headerSize, errBroken, 0, errBroken},
+		{"partial payload", 5, headerSize + 2, errBroken, 0, errBroken},
+		{"partial second frame", frameMax + 5, firstFrame + headerSize + 2, errBroken, frameMax, errBroken},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			inner, p := newPeer(t)
+			conn := &dataLimitConn{ReadWriteCloser: inner, left: c.limit, err: c.err}
+			st := openStream(t, Client(conn), p, 1)
+
+			w := startWrite(st, pattern(1, c.size))
+			p.readPayload(uint32(c.limit))
+			expectWrite(t, "Write", w, c.want, c.wantErr)
+			p.expectEnd()
+		})
+	}
+}
+
 // TestWriteFails checks that the session ends when a write to the connection
 // fails, for each call that writes a frame. After a failed write, the bytes
 // on the connection can stop in the middle of a frame, so the session cannot
