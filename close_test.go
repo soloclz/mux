@@ -693,6 +693,35 @@ func TestCloseConcurrent(t *testing.T) {
 	endWhileWriting(t, (*Stream).Close, rst(1), ErrStreamClosed, false)
 }
 
+// TestCloseNoWait checks that Close returns while the connection takes no
+// data, and that the RST goes out when the connection takes data again.
+func TestCloseNoWait(t *testing.T) {
+	conn, p := newPeer(t)
+	s := Client(conn)
+	st, other := openStream(t, s, p, 1), openStream(t, s, p, 3)
+
+	// The peer does not read the payload, so the Write holds the connection.
+	w := startWrite(st, []byte("hello"))
+	if h, want := p.read(), (header{Type: typeData, StreamID: 1, Length: 5}); h != want {
+		t.Fatalf("the session sent frame %+v, want %+v", h, want)
+	}
+
+	await(t, "Close of the stream with the Write", startClose(st))
+	await(t, "Close of another stream", startClose(other))
+	waiting(t, "Write", w)
+
+	if got := p.readPayload(5); string(got) != "hello" {
+		t.Fatalf("the session sent %q, want %q", got, "hello")
+	}
+	awaitWrite(t, w, []byte("hello"))
+
+	// The two RSTs can come in any order.
+	a, b := p.read(), p.read()
+	if (a != rst(1) || b != rst(3)) && (a != rst(3) || b != rst(1)) {
+		t.Fatalf("the session sent %+v and %+v, want one RST for each stream", a, b)
+	}
+}
+
 // TestStreamRemoved checks that the session does not keep a stream that has
 // ended. A session that keeps them uses more memory for each stream that it
 // has carried.

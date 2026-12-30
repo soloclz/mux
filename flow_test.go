@@ -541,8 +541,9 @@ func TestWindowConcurrent(t *testing.T) {
 
 		w := startWrite(st, pattern(1, window+1000))
 		e := end(st, p)
-		// When the calls have returned, the session sends nothing more for
-		// stream 1. A new stream marks that point on the connection.
+		// When the calls have returned, the session sends no more data for
+		// stream 1. A new stream marks that point on the connection. The RST
+		// can come after it, because Close does not wait for the RST.
 		finished := start(func() (int, error) {
 			r := <-w
 			if !errors.Is(r.err, stopped) {
@@ -555,16 +556,15 @@ func TestWindowConcurrent(t *testing.T) {
 			return r.v, err
 		})
 
-		received, sawRST := 0, 0
-		for {
+		received, sawRST, sawSYN := 0, 0, false
+		for !sawSYN || sawRST < rsts {
 			h := p.read()
-			if h == sentSYN(3) {
-				break
-			}
 			switch {
+			case h == sentSYN(3):
+				sawSYN = true
 			case h == rst(1):
 				sawRST++
-			case h.Type == typeData && h.StreamID == 1 && h.Flags == 0 && h.Length > 0:
+			case !sawSYN && h.Type == typeData && h.StreamID == 1 && h.Flags == 0 && h.Length > 0:
 				received += len(p.readPayload(h.Length))
 			default:
 				t.Fatalf("the session sent %+v, want a data frame or an RST for stream 1", h)

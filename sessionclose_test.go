@@ -696,7 +696,7 @@ func TestSessionCloseNoWait(t *testing.T) {
 
 	t.Run("Close of a stream", func(t *testing.T) {
 		st := setup(t, func(*peer) {})
-		expectErr(t, "Close of the stream", startClose(st), ErrSessionClosed)
+		await(t, "Close of the stream", startClose(st))
 	})
 	// Read has a window update to send when it has taken minUpdate.
 	t.Run("Read that takes a full window", func(t *testing.T) {
@@ -881,9 +881,6 @@ func TestWriteFails(t *testing.T) {
 		{"CloseWrite", func(t *testing.T, s *Session, p *peer) func() error {
 			return openStream(t, s, p, 3).CloseWrite
 		}},
-		{"Close of a stream", func(t *testing.T, s *Session, p *peer) func() error {
-			return openStream(t, s, p, 3).Close
-		}},
 	}
 	for _, c := range calls {
 		t.Run(c.name, func(t *testing.T) {
@@ -905,6 +902,25 @@ func TestWriteFails(t *testing.T) {
 			expectOneClose(t, inner)
 		})
 	}
+
+	// Close of a stream does not wait for its RST, so it returns nil. The
+	// session must still end when the write fails.
+	t.Run("Close of a stream", func(t *testing.T) {
+		inner, p := newPeer(t)
+		conn := &brokenConn{ReadWriteCloser: inner}
+		s := Client(conn)
+		st, idle := openStream(t, s, p, 1), openStream(t, s, p, 3)
+		r := startRead(idle, 16)
+		waiting(t, "Read", r)
+
+		conn.broken.Store(true)
+		await(t, "Close", startClose(st))
+
+		expectErr(t, "Read on another stream", r, ErrSessionClosed)
+		expectErr(t, "Open after the failure", start(s.Open), ErrSessionClosed)
+		p.expectClosed()
+		expectOneClose(t, inner)
+	})
 
 	// Read writes a window update when it has taken minUpdate. The write
 	// fails, and the session ends. Read must still return all the data that

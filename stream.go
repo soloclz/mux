@@ -14,7 +14,8 @@ import (
 // A stream that no goroutine reads does not stop the other streams.
 //
 // A Stream has no deadlines. Close stops a Read that waits for data, and a
-// Write that waits for the peer to read. The methods are safe to call at the
+// Write that waits for the peer to read the stream. Only Session.Close stops a
+// Write that waits for the connection. The methods are safe to call at the
 // same time from different goroutines.
 type Stream struct {
 	// id is the stream ID. It does not change.
@@ -389,7 +390,8 @@ func (st *Stream) CloseWrite() error {
 // Data that no Read took is lost, also on the peer. When the peer must get all
 // the data, call CloseWrite before Close.
 //
-// A second call does nothing and returns nil.
+// Close does not wait for the connection and always returns nil. A second call
+// does nothing.
 func (st *Stream) Close() error {
 	st.stateLock.Lock()
 	receivedFIN := st.readErr == io.EOF
@@ -414,5 +416,7 @@ func (st *Stream) Close() error {
 	}
 
 	h := header{Type: typeWindowUpdate, Flags: flagRST, StreamID: st.id}
-	return st.session.writeFrame(h, nil)
+	// The connection can be stuck, so do not wait for it.
+	go st.session.writeFrame(h, nil)
+	return nil
 }

@@ -74,8 +74,8 @@ var (
 	// many streams wait for its Accept.
 	ErrStreamReset = errors.New("mux: read/write on reset stream")
 
-	// ErrSessionClosed is the error of Open, Accept and the methods of a
-	// Stream after the session has ended. A stream that ended before that
+	// ErrSessionClosed is the error of Open, Accept, Read, Write and
+	// CloseWrite after the session has ended. A stream that ended before that
 	// keeps its own error.
 	ErrSessionClosed = errors.New("mux: session closed")
 	// ErrStreamsExhausted is the error of Open when the session has used all
