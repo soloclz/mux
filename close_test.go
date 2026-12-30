@@ -114,6 +114,9 @@ func TestClose(t *testing.T) {
 		conn, p := newPeer(t)
 		st := openStream(t, Client(conn), p, 1)
 
+		p.write(ack(1))
+		p.sync()
+
 		cw := startCloseWrite(st)
 		p.expect(finStream1)
 		await(t, "CloseWrite", cw)
@@ -519,18 +522,28 @@ func TestRST(t *testing.T) {
 		p.writeData(1, []byte("hello"))
 		expectData(t, st, []byte("hello"))
 	})
-	// The stream is in the queue when the RST arrives. Accept returns it,
-	// and the stream reports the RST.
+	// The stream is in the queue when the RST arrives. It has no data for the
+	// program, so Accept returns the next stream.
 	t.Run("RST before Accept", func(t *testing.T) {
 		conn, p := newPeer(t)
 		s := Client(conn)
 
 		p.write(syn(2))
 		p.write(rst(2))
+		acceptStream(t, s, p, 4)
+	})
+	// After a FIN the data is complete, so the stream stays in the queue.
+	t.Run("FIN and RST before Accept", func(t *testing.T) {
+		conn, p := newPeer(t)
+		s := Client(conn)
+
+		p.write(syn(2))
+		p.writeData(2, []byte("hello"))
+		p.write(fin(2))
+		p.write(rst(2))
 		accept := start(s.Accept)
 		p.expect(ackStream2)
-		st := awaitStream(t, "Accept", accept)
-		expectErr(t, "Read after the RST", startRead(st, 16), ErrStreamReset)
+		expectAll(t, awaitStream(t, "Accept", accept), []byte("hello"))
 	})
 	// The specification allows RST on a data frame. The session reads the
 	// payload: the next frame starts after it.
@@ -1001,18 +1014,6 @@ func TestBufferReleased(t *testing.T) {
 		p.write(rst(1))
 		p.sync()
 		expectReleased(t, st)
-	})
-	t.Run("RST while the stream waits for Accept", func(t *testing.T) {
-		conn, p := newPeer(t)
-		s := Client(conn)
-		p.write(syn(2))
-		p.writeData(2, make([]byte, size))
-		p.write(rst(2))
-		p.sync()
-
-		accept := start(s.Accept)
-		p.expectFrame(sentACK(2))
-		expectReleased(t, awaitStream(t, "Accept", accept))
 	})
 	// The payload arrives after the RST in the same frame has ended the
 	// stream.

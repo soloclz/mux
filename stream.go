@@ -214,7 +214,8 @@ func (st *Stream) receiveRST() {
 	}
 
 	st.writeErr = ErrStreamReset
-	if st.readErr == nil {
+	dropped := st.readErr == nil
+	if dropped {
 		st.readErr = ErrStreamReset
 		st.unread = bytes.Buffer{}
 	}
@@ -222,6 +223,9 @@ func (st *Stream) receiveRST() {
 	st.stateLock.Unlock()
 
 	st.session.deleteStream(st.id)
+	if dropped {
+		st.session.dropUnaccepted(st)
+	}
 }
 
 // addSendWindow adds the n bytes of a window update from the peer to
@@ -415,8 +419,17 @@ func (st *Stream) Close() error {
 		return nil
 	}
 
+	if sentFIN && st.session.delayRST(st.id) {
+		return nil
+	}
+
 	h := header{Type: typeWindowUpdate, Flags: flagRST, StreamID: st.id}
-	// The connection can be stuck, so do not wait for it.
-	go st.session.writeFrame(h, nil)
+	// The connection can be stuck, so do not wait for it. The slot comes last,
+	// because the RST makes room in the accept queue of the peer.
+	go func() {
+		st.session.writeFrame(h, nil)
+		st.session.releaseOpenSlot(h.StreamID)
+	}()
+
 	return nil
 }

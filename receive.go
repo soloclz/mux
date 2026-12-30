@@ -47,8 +47,9 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 		return errProtocol
 	}
 
-	if h.Flags&(flagACK|flagRST) != 0 {
-		s.receiveAnswer(h)
+	// Each frame is an answer, because some peers leave the ACK out.
+	if s.releaseOpenSlot(h.StreamID) && h.Flags&(flagRST|flagFIN) == 0 {
+		go s.writeFrame(header{Type: typeWindowUpdate, Flags: flagRST, StreamID: h.StreamID}, nil)
 	}
 
 	// The peer sets Length, so look at it before the stream opens and before
@@ -128,17 +129,34 @@ func (s *Session) receivePing(h header) error {
 	return nil
 }
 
-// receiveAnswer handles an ACK or an RST, the two answers to a stream from
-// Open. The first answer gives the slot of the stream back. That does not
-// wait, because each ID in unansweredOpens has one element in openSlots.
-func (s *Session) receiveAnswer(h header) {
+// releaseOpenSlot gives the slot of a stream from Open back, if it has one.
+// It does not wait: each ID in unansweredOpens has one element in openSlots.
+// It returns true if the caller must send the RST that delayRST held back.
+func (s *Session) releaseOpenSlot(id uint32) bool {
 	s.streamsLock.Lock()
 	defer s.streamsLock.Unlock()
 
-	if s.unansweredOpens[h.StreamID] {
-		delete(s.unansweredOpens, h.StreamID)
+	needsRST, ok := s.unansweredOpens[id]
+	if ok {
+		delete(s.unansweredOpens, id)
 		<-s.openSlots
 	}
+
+	return needsRST
+}
+
+// delayRST holds the RST of Close back until the peer answers the stream: a
+// peer can send no answer after an RST. It returns false if the peer has
+// answered.
+func (s *Session) delayRST(id uint32) bool {
+	s.streamsLock.Lock()
+	defer s.streamsLock.Unlock()
+
+	_, ok := s.unansweredOpens[id]
+	if ok {
+		s.unansweredOpens[id] = true
+	}
+	return ok
 }
 
 // receiveSYN puts a stream that the peer opens in acceptQueue and in streams,
@@ -163,14 +181,15 @@ func (s *Session) receiveSYN(h header) error {
 		return errProtocol
 	}
 
-	stream := newStream(h.StreamID, s)
-	select {
-	case s.acceptQueue <- stream:
-		s.streams[h.StreamID] = stream
-	default:
+	if len(s.acceptQueue) == acceptBacklog {
 		if !s.refuseStream(h.StreamID) {
 			return errSendQueueFull
 		}
+	} else {
+		stream := newStream(h.StreamID, s)
+		s.streams[h.StreamID] = stream
+		s.acceptQueue = append(s.acceptQueue, stream)
+		s.wakeAccept()
 	}
 
 	return nil

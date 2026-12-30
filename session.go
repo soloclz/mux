@@ -3,6 +3,7 @@ package mux
 import (
 	"io"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,8 +35,10 @@ type Session struct {
 	// isServer is true for a Session from Server. It does not change.
 	isServer bool
 	// acceptQueue holds the streams that the peer opened and that Accept has
-	// not taken yet. Each of them is also in streams.
-	acceptQueue chan *Stream
+	// not taken yet.
+	acceptQueue []*Stream
+	// acceptEvent has one element while acceptQueue can have a stream.
+	acceptEvent chan struct{}
 
 	// sendQueue holds the frames that writeQueued writes: the pings of
 	// keepAlive, and the replies and RSTs of the receive goroutine. No
@@ -43,9 +46,9 @@ type Session struct {
 	// when the session ends.
 	sendQueue chan header
 
-	// openSlots has one element for each stream from Open that the peer has
-	// not answered with ACK or RST. Such a stream uses a place in the accept
-	// queue of the peer, so Open waits while openSlots is full.
+	// openSlots has one element for each stream from Open that can be in the
+	// accept queue of the peer: the peer has sent no frame for it, and this
+	// end has sent no RST. Open waits while openSlots is full.
 	openSlots chan struct{}
 
 	// writeLock lets only one Write to conn run at a time. A goroutine holds
@@ -64,8 +67,8 @@ type Session struct {
 	// protects it.
 	writeBuf []byte
 
-	// streamsLock protects the three fields below it. A goroutine that holds
-	// it must not wait or lock another lock.
+	// streamsLock protects acceptQueue and the three fields below it. A
+	// goroutine that holds it must not wait or lock another lock.
 	streamsLock sync.Mutex
 	// nextStreamID is the ID of the next stream that Open starts.
 	nextStreamID uint32
@@ -74,8 +77,8 @@ type Session struct {
 	streams map[uint32]*Stream
 
 	// unansweredOpens holds the ID of each stream that has an element in
-	// openSlots. It is not a field of Stream, because the answer can arrive
-	// after Close has removed the stream.
+	// openSlots. The value is true after delayRST. It is not a field of Stream,
+	// because the answer can arrive after Close has removed the stream.
 	unansweredOpens map[uint32]bool
 
 	// closedEvent is closed when the session has ended: see isEnded. Close
@@ -126,7 +129,7 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		nextStreamID = 2
 	}
 	s := &Session{
-		acceptQueue:     make(chan *Stream, acceptBacklog),
+		acceptEvent:     make(chan struct{}, 1),
 		sendQueue:       make(chan header, sendBacklog),
 		openSlots:       make(chan struct{}, acceptBacklog),
 		writeLock:       make(chan struct{}, 1),
@@ -199,7 +202,7 @@ func (s *Session) Open() (*Stream, error) {
 	// The peer can answer before writeFrame returns, so the stream goes into
 	// the two maps first.
 	s.streams[h.StreamID] = stream
-	s.unansweredOpens[h.StreamID] = true
+	s.unansweredOpens[h.StreamID] = false
 	s.streamsLock.Unlock()
 
 	h.Length = stream.growInitialWindow()
@@ -216,11 +219,16 @@ func (s *Session) Open() (*Stream, error) {
 // At most 256 streams wait for Accept. The session refuses the streams above
 // that number.
 func (s *Session) Accept() (*Stream, error) {
-	select {
-	case stream := <-s.acceptQueue:
-		// When the two cases are ready, select takes one of them at random.
-		if s.isEnded() {
+	for {
+		select {
+		case <-s.acceptEvent:
+		case <-s.closedEvent:
 			return nil, ErrSessionClosed
+		}
+
+		stream := s.nextAccept()
+		if stream == nil {
+			continue
 		}
 
 		h := header{Type: typeWindowUpdate, Flags: flagACK, StreamID: stream.id, Length: stream.growInitialWindow()}
@@ -228,9 +236,44 @@ func (s *Session) Accept() (*Stream, error) {
 		if err != nil {
 			return nil, err
 		}
+
 		return stream, nil
-	case <-s.closedEvent:
-		return nil, ErrSessionClosed
+	}
+}
+
+// wakeAccept lets one Accept look at acceptQueue. It does not wait.
+func (s *Session) wakeAccept() {
+	select {
+	case s.acceptEvent <- struct{}{}:
+	default:
+	}
+}
+
+// nextAccept takes the first stream from acceptQueue, or returns nil.
+func (s *Session) nextAccept() *Stream {
+	s.streamsLock.Lock()
+	defer s.streamsLock.Unlock()
+
+	if len(s.acceptQueue) == 0 {
+		return nil
+	}
+
+	stream := s.acceptQueue[0]
+	s.acceptQueue[0] = nil
+	s.acceptQueue = s.acceptQueue[1:]
+	if len(s.acceptQueue) > 0 {
+		s.wakeAccept()
+	}
+	return stream
+}
+
+// dropUnaccepted removes stream from acceptQueue, if Accept has not taken it.
+func (s *Session) dropUnaccepted(stream *Stream) {
+	s.streamsLock.Lock()
+	defer s.streamsLock.Unlock()
+
+	if i := slices.Index(s.acceptQueue, stream); i >= 0 {
+		s.acceptQueue = slices.Delete(s.acceptQueue, i, i+1)
 	}
 }
 
@@ -250,13 +293,7 @@ func (s *Session) Close() error {
 		s.streams = nil
 		close(s.closedEvent)
 
-		// Accept can take the last stream at the same time, so do not wait for one.
-		for len(s.acceptQueue) > 0 {
-			select {
-			case <-s.acceptQueue:
-			default:
-			}
-		}
+		s.acceptQueue = nil
 		s.streamsLock.Unlock()
 
 		// Wake each Read, and each Write that waits for window.

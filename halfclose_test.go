@@ -27,7 +27,7 @@ func fin(id uint32) header {
 // after it has finished the frame before it.
 func (p *peer) sync() {
 	p.t.Helper()
-	p.write(header{Type: typeWindowUpdate, StreamID: 99})
+	p.write(header{Type: typeWindowUpdate, StreamID: 99999})
 }
 
 // startCloseWrite calls st.CloseWrite in a new goroutine.
