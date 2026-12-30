@@ -67,7 +67,7 @@ var (
 	// ErrWriteClosed is the error of a Write on a stream after CloseWrite.
 	ErrWriteClosed = errors.New("mux: write on closed stream")
 	// ErrStreamClosed is the error of Read, Write and CloseWrite after this
-	// end has called Close on the stream.
+	// end has called Close on the stream, if the peer did not do that first.
 	ErrStreamClosed = errors.New("mux: read/write on closed stream")
 	// ErrStreamReset is the error of Read, Write and CloseWrite after the peer
 	// has called Close on the stream, or has refused the stream because too

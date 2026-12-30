@@ -14,9 +14,9 @@ import (
 //
 // A Session sends a ping each 10 seconds. It ends when the program calls Close,
 // when the connection fails, or when the peer breaks the protocol, reports an
-// error or does not answer two pings. Then it closes the connection, and each
-// call that waits returns. To continue, make a new connection and a new
-// Session.
+// error or sends nothing for 20 to 30 seconds. Then it closes the connection,
+// and each call that waits returns. To continue, make a new connection and a
+// new Session.
 type Session struct {
 	// closeOnce runs the steps in Close one time only.
 	closeOnce sync.Once
