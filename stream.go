@@ -26,7 +26,7 @@ type Stream struct {
 	// that the receive goroutine and Close never wait long for it.
 	stateLock sync.Mutex
 	// unread holds the data that arrived and that Read has not taken yet.
-	// Close, an RST and releaseBuffers replace it with an empty one, because
+	// Close, an RST and releaseBuffer replace it with an empty one, because
 	// Reset would keep the memory.
 	unread bytes.Buffer
 
@@ -113,58 +113,53 @@ func (st *Stream) Write(p []byte) (int, error) {
 
 	st.stateLock.Lock()
 	err := st.writeErrLocked()
-	sentFIN := st.sentFIN
+	if err == nil && st.sentFIN {
+		err = ErrWriteClosed
+	}
 	st.stateLock.Unlock()
-
 	if err != nil {
 		return 0, err
 	}
 
-	if sentFIN {
-		return 0, ErrWriteClosed
-	}
-
-	length := len(p)
-	if length == 0 {
-		return 0, nil
-	}
-
-	offset := 0
-	for offset < length {
-		left := length - offset
-
-		// Wait for window. Look at the error each time, also when there is
-		// window: Close, an RST and the end of the session must stop a Write
-		// that has more frames to send.
-		st.stateLock.Lock()
-		for {
-			err := st.writeErrLocked()
-			if err != nil {
-				st.stateLock.Unlock()
-				return offset, err
-			}
-
-			if st.sendWindow > 0 {
-				break
-			}
-			st.cond.Wait()
+	sent := 0
+	for sent < len(p) {
+		size, err := st.takeWindow(len(p) - sent)
+		if err != nil {
+			return sent, err
 		}
-		// The peer controls sendWindow, and the value can be too large for an
-		// int with 32 bits, so compare it as uint32.
-		limit := uint32(min(left, maxSendPayload))
-		size := int(min(limit, st.sendWindow))
-		st.sendWindow -= uint32(size)
-		st.stateLock.Unlock()
 
 		h := header{Type: typeData, StreamID: st.id, Length: uint32(size)}
-		err := st.session.writeFrame(h, p[offset:offset+size])
+		err = st.session.writeFrame(h, p[sent:sent+size])
 		if err != nil {
-			return offset, err
+			return sent, err
 		}
-		offset += size
+		sent += size
+	}
+	return sent, nil
+}
+
+// takeWindow waits for window and takes the part for the next data frame of a
+// Write that has left bytes to send. It looks at the error also when there is
+// window: Close, an RST and the end of the session must stop that Write.
+func (st *Stream) takeWindow(left int) (int, error) {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	for {
+		if err := st.writeErrLocked(); err != nil {
+			return 0, err
+		}
+		if st.sendWindow > 0 {
+			break
+		}
+		st.cond.Wait()
 	}
 
-	return length, nil
+	// The peer controls sendWindow, and the value can be too large for an
+	// int with 32 bits, so compare it as uint32.
+	size := min(uint32(min(left, maxSendPayload)), st.sendWindow)
+	st.sendWindow -= size
+	return int(size), nil
 }
 
 // writeErrLocked returns the error that stops Write and CloseWrite, or nil.
@@ -188,6 +183,7 @@ func (st *Stream) writeErrLocked() error {
 func (st *Stream) deliver(p []byte, fin bool) {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
+
 	if st.session.isEnded() || st.readErr != nil {
 		return
 	}
@@ -203,12 +199,7 @@ func (st *Stream) deliver(p []byte, fin bool) {
 // no Read took, but not after a FIN, because then no data is missing.
 func (st *Stream) receiveRST() {
 	st.stateLock.Lock()
-	if st.session.isEnded() {
-		st.stateLock.Unlock()
-		return
-	}
-
-	if st.writeErr != nil {
+	if st.session.isEnded() || st.writeErr != nil {
 		st.stateLock.Unlock()
 		return
 	}
@@ -234,8 +225,8 @@ func (st *Stream) receiveRST() {
 func (st *Stream) addSendWindow(n uint32) {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
-	st.sendWindow += n
 
+	st.sendWindow += n
 	st.cond.Broadcast()
 }
 
@@ -266,7 +257,6 @@ func (st *Stream) receiveData(r io.Reader, length uint32, fin bool) error {
 
 	// deliver copies payload, so the next frame can use the memory again.
 	st.deliver(payload, fin)
-
 	return nil
 }
 
@@ -288,37 +278,22 @@ func (st *Stream) Read(p []byte) (int, error) {
 	// error: the bytes in p are good. writeFrame has ended the session, so a
 	// later Read returns the error.
 	if delta > 0 {
-		h := header{Type: typeWindowUpdate, StreamID: st.id, Length: delta}
-		st.session.writeFrame(h, nil)
+		st.session.writeFrame(windowUpdate(st.id, 0, delta), nil)
 	}
 	return n, err
 }
 
-// read is the part of Read that needs stateLock. It returns the number of
-// bytes that it copied into p, and the number of bytes of window that Read
-// must give to the peer.
+// read is the part of Read that needs stateLock. n is the number of bytes that
+// it copied into p, and delta is the window that Read must give to the peer.
 //
-// The second number is 0 after the FIN of the peer. The peer can have closed
+// delta is 0 after the FIN of the peer. The peer can have closed
 // the connection then, and a write that fails would end the session while
 // unread still has data.
-func (st *Stream) read(p []byte) (int, uint32, error) {
+func (st *Stream) read(p []byte) (n int, delta uint32, err error) {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
 
-	for {
-		if st.unread.Len() > 0 {
-			n, err := st.unread.Read(p)
-			if err != nil {
-				return 0, 0, err
-			}
-			st.unreturned += uint32(n)
-			delta := uint32(0)
-			if st.unreturned >= minWindowUpdate && st.readErr == nil {
-				delta = st.unreturned + st.growAfterLapLocked()
-				st.unreturned = 0
-			}
-			return n, delta, nil
-		}
+	for st.unread.Len() == 0 {
 		if st.readErr != nil {
 			return 0, 0, st.readErr
 		}
@@ -329,6 +304,27 @@ func (st *Stream) read(p []byte) (int, uint32, error) {
 			return 0, 0, ErrSessionClosed
 		}
 		st.cond.Wait()
+	}
+
+	n, _ = st.unread.Read(p) // no error, because unread has data
+	st.unreturned += uint32(n)
+	if st.unreturned < minWindowUpdate || st.readErr != nil {
+		return n, 0, nil
+	}
+
+	delta = st.unreturned + st.growAfterLapLocked()
+	st.unreturned = 0
+	return n, delta, nil
+}
+
+// releaseBuffer frees the memory of unread if it is empty. If not, the stream
+// would keep the memory of its largest burst until Close.
+func (st *Stream) releaseBuffer() {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	if st.unread.Len() == 0 {
+		st.unread = bytes.Buffer{}
 	}
 }
 
@@ -371,23 +367,20 @@ func (st *Stream) growAfterLapLocked() uint32 {
 func (st *Stream) CloseWrite() error {
 	st.sendLock.Lock()
 	defer st.sendLock.Unlock()
+
 	st.stateLock.Lock()
-	err := st.writeErrLocked()
-	if err != nil {
+	if err := st.writeErrLocked(); err != nil {
 		st.stateLock.Unlock()
 		return err
 	}
-
 	if st.sentFIN {
 		st.stateLock.Unlock()
 		return nil
 	}
-
 	st.sentFIN = true
 	st.stateLock.Unlock()
 
-	h := header{Type: typeWindowUpdate, Flags: flagFIN, StreamID: st.id}
-	return st.session.writeFrame(h, nil)
+	return st.session.writeFrame(windowUpdate(st.id, flagFIN, 0), nil)
 }
 
 // Close ends the stream in the two directions and removes it from the session.
@@ -415,21 +408,19 @@ func (st *Stream) Close() error {
 
 	st.session.deleteStream(st.id)
 
+	// With a FIN in each direction, the peer needs no RST.
 	if receivedFIN && sentFIN {
 		return nil
 	}
-
 	if sentFIN && st.session.delayRST(st.id) {
 		return nil
 	}
 
-	h := header{Type: typeWindowUpdate, Flags: flagRST, StreamID: st.id}
 	// The connection can be stuck, so do not wait for it. The slot comes last,
 	// because the RST makes room in the accept queue of the peer.
 	go func() {
-		st.session.writeFrame(h, nil)
-		st.session.releaseOpenSlot(h.StreamID)
+		st.session.writeFrame(windowUpdate(st.id, flagRST, 0), nil)
+		st.session.releaseOpenSlot(st.id)
 	}()
-
 	return nil
 }

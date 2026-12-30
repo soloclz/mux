@@ -58,6 +58,17 @@ type header struct {
 	Length   uint32 // meaning depends on Type
 }
 
+// windowUpdate returns the header of a typeWindowUpdate frame. This end also
+// uses such a frame to send SYN, ACK, FIN and RST.
+func windowUpdate(id uint32, flags uint16, delta uint32) header {
+	return header{Type: typeWindowUpdate, Flags: flags, StreamID: id, Length: delta}
+}
+
+// has returns true if h has at least one of flags.
+func (h header) has(flags uint16) bool {
+	return h.Flags&flags != 0
+}
+
 // encode returns the 12 bytes that represent h on the wire.
 func (h header) encode() [headerSize]byte {
 	var b [headerSize]byte

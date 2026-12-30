@@ -46,15 +46,15 @@ func (s *Session) writeFrame(h header, p []byte) error {
 	return err
 }
 
-// enqueue puts h in sendQueue for writeQueued, and does not wait. It returns
-// false if the queue is full. Then the caller must end the session, because
-// the peer would wait for a frame that never comes.
-func (s *Session) enqueue(h header) bool {
+// enqueue puts h in sendQueue for writeQueued, and does not wait. After an
+// error the caller must end the session, because the peer would wait for a
+// frame that never comes.
+func (s *Session) enqueue(h header) error {
 	select {
 	case s.sendQueue <- h:
-		return true
+		return nil
 	default:
-		return false
+		return errSendQueueFull
 	}
 }
 
@@ -73,15 +73,13 @@ func (s *Session) writeQueued() {
 }
 
 // replyPing queues the reply to a ping. The reply has the same length, which
-// tells the peer which ping it is for. The result is that of enqueue.
-func (s *Session) replyPing(length uint32) bool {
-	h := header{Type: typePing, Flags: flagACK, StreamID: 0, Length: length}
-	return s.enqueue(h)
+// tells the peer which ping it is for.
+func (s *Session) replyPing(length uint32) error {
+	return s.enqueue(header{Type: typePing, Flags: flagACK, Length: length})
 }
 
 // refuseStream queues an RST for a stream from the peer that the session does
-// not accept. The result is that of enqueue.
-func (s *Session) refuseStream(id uint32) bool {
-	h := header{Type: typeWindowUpdate, Flags: flagRST, StreamID: id}
-	return s.enqueue(h)
+// not accept.
+func (s *Session) refuseStream(id uint32) error {
+	return s.enqueue(windowUpdate(id, flagRST, 0))
 }

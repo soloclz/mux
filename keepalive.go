@@ -1,7 +1,6 @@
 package mux
 
 import (
-	"bytes"
 	"io"
 	"maps"
 	"slices"
@@ -56,8 +55,7 @@ func (s *Session) keepAlive() {
 			// arrive immediately.
 			s.unansweredPings.Add(1)
 
-			h := header{Type: typePing, Flags: flagSYN, StreamID: 0, Length: 0}
-			if !s.enqueue(h) {
+			if err := s.enqueue(header{Type: typePing, Flags: flagSYN}); err != nil {
 				s.Close()
 				return
 			}
@@ -66,18 +64,13 @@ func (s *Session) keepAlive() {
 	}
 }
 
-// releaseBuffers frees the memory of each stream that has no unread data. If
-// not, a stream would keep the memory of its largest burst until Close.
+// releaseBuffers calls releaseBuffer on each stream.
 func (s *Session) releaseBuffers() {
 	s.streamsLock.Lock()
 	streams := slices.Collect(maps.Values(s.streams))
 	s.streamsLock.Unlock()
 
 	for _, stream := range streams {
-		stream.stateLock.Lock()
-		if stream.unread.Len() == 0 {
-			stream.unread = bytes.Buffer{}
-		}
-		stream.stateLock.Unlock()
+		stream.releaseBuffer()
 	}
 }

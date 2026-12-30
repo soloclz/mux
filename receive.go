@@ -47,10 +47,7 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 		return errProtocol
 	}
 
-	// Each frame is an answer, because some peers leave the ACK out.
-	if s.releaseOpenSlot(h.StreamID) && h.Flags&(flagRST|flagFIN) == 0 {
-		go s.writeFrame(header{Type: typeWindowUpdate, Flags: flagRST, StreamID: h.StreamID}, nil)
-	}
+	s.receiveAnswer(h)
 
 	// The peer sets Length, so look at it before the stream opens and before
 	// the allocation. On a window update it is not a size.
@@ -58,7 +55,7 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 		return errProtocol
 	}
 
-	if h.Flags&flagSYN != 0 {
+	if h.has(flagSYN) {
 		if err := s.receiveSYN(h); err != nil {
 			return err
 		}
@@ -84,11 +81,11 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 
 	// RST comes before the payload, because Read must not wait for data that
 	// it will not return.
-	if h.Flags&flagRST != 0 {
+	if h.has(flagRST) {
 		stream.receiveRST()
 	}
 
-	fin := h.Flags&flagFIN != 0
+	fin := h.has(flagFIN)
 	if h.Type == typeData {
 		return stream.receiveData(r, h.Length, fin)
 	}
@@ -116,47 +113,22 @@ func (s *Session) receiveGoAway(h header) error {
 // receivePing handles a ping. SYN asks for a reply. ACK is the reply to a
 // ping of this end, and the first one sets rtt.
 func (s *Session) receivePing(h header) error {
-	if h.Flags&flagSYN != 0 {
-		if !s.replyPing(h.Length) {
-			return errSendQueueFull
-		}
-	}
-
-	if h.Flags&flagACK != 0 && s.rtt.Load() == 0 {
+	if h.has(flagACK) && s.rtt.Load() == 0 {
 		s.rtt.Store(int64(time.Since(s.firstPingAt)))
 	}
-
+	if h.has(flagSYN) {
+		return s.replyPing(h.Length)
+	}
 	return nil
 }
 
-// releaseOpenSlot gives the slot of a stream from Open back, if it has one.
-// It does not wait: each ID in unansweredOpens has one element in openSlots.
-// It returns true if the caller must send the RST that delayRST held back.
-func (s *Session) releaseOpenSlot(id uint32) bool {
-	s.streamsLock.Lock()
-	defer s.streamsLock.Unlock()
-
-	needsRST, ok := s.unansweredOpens[id]
-	if ok {
-		delete(s.unansweredOpens, id)
-		<-s.openSlots
+// receiveAnswer handles the first frame for a stream from Open. Each frame is
+// an answer, because some peers leave the ACK out.
+func (s *Session) receiveAnswer(h header) {
+	needsRST := s.releaseOpenSlot(h.StreamID)
+	if needsRST && !h.has(flagFIN|flagRST) {
+		go s.writeFrame(windowUpdate(h.StreamID, flagRST, 0), nil)
 	}
-
-	return needsRST
-}
-
-// delayRST holds the RST of Close back until the peer answers the stream: a
-// peer can send no answer after an RST. It returns false if the peer has
-// answered.
-func (s *Session) delayRST(id uint32) bool {
-	s.streamsLock.Lock()
-	defer s.streamsLock.Unlock()
-
-	_, ok := s.unansweredOpens[id]
-	if ok {
-		s.unansweredOpens[id] = true
-	}
-	return ok
 }
 
 // receiveSYN puts a stream that the peer opens in acceptQueue and in streams,
@@ -182,16 +154,13 @@ func (s *Session) receiveSYN(h header) error {
 	}
 
 	if len(s.acceptQueue) == acceptBacklog {
-		if !s.refuseStream(h.StreamID) {
-			return errSendQueueFull
-		}
-	} else {
-		stream := newStream(h.StreamID, s)
-		s.streams[h.StreamID] = stream
-		s.acceptQueue = append(s.acceptQueue, stream)
-		s.wakeAccept()
+		return s.refuseStream(h.StreamID)
 	}
 
+	stream := newStream(h.StreamID, s)
+	s.streams[h.StreamID] = stream
+	s.acceptQueue = append(s.acceptQueue, stream)
+	s.wakeAccept()
 	return nil
 }
 

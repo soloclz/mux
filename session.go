@@ -18,38 +18,14 @@ import (
 // and each call that waits returns. To continue, make a new connection and a
 // new Session.
 type Session struct {
-	// closeOnce runs the steps in Close one time only.
-	closeOnce sync.Once
-
-	// goAwayOnce closes goAwayEvent one time only, because the peer can send
-	// more than one go away.
-	goAwayOnce sync.Once
-
 	// conn is the connection. Only the receive goroutine reads from it.
 	conn io.ReadWriteCloser
+	// isServer is true for a Session from Server. It does not change.
+	isServer bool
 
 	// readBuf is the memory that payloadBuf gives out. Only the receive
 	// goroutine uses it, so it needs no lock.
 	readBuf []byte
-
-	// isServer is true for a Session from Server. It does not change.
-	isServer bool
-	// acceptQueue holds the streams that the peer opened and that Accept has
-	// not taken yet.
-	acceptQueue []*Stream
-	// acceptEvent has one element while acceptQueue can have a stream.
-	acceptEvent chan struct{}
-
-	// sendQueue holds the frames that writeQueued writes: the pings of
-	// keepAlive, and the replies and RSTs of the receive goroutine. No
-	// goroutine closes it, because the receive goroutine can still send to it
-	// when the session ends.
-	sendQueue chan header
-
-	// openSlots has one element for each stream from Open that can be in the
-	// accept queue of the peer: the peer has sent no frame for it, and this
-	// end has sent no RST. Open waits while openSlots is full.
-	openSlots chan struct{}
 
 	// writeLock lets only one Write to conn run at a time. A goroutine holds
 	// it while its element is in the channel. A channel gives the lock in
@@ -67,27 +43,46 @@ type Session struct {
 	// protects it.
 	writeBuf []byte
 
-	// streamsLock protects acceptQueue and the three fields below it. A
-	// goroutine that holds it must not wait or lock another lock.
+	// sendQueue holds the frames that writeQueued writes: the pings of
+	// keepAlive, and the replies and RSTs of the receive goroutine. No
+	// goroutine closes it, because the receive goroutine can still send to it
+	// when the session ends.
+	sendQueue chan header
+
+	// streamsLock protects the four fields below it. A goroutine that holds
+	// it must not wait or lock another lock.
 	streamsLock sync.Mutex
 	// nextStreamID is the ID of the next stream that Open starts.
 	nextStreamID uint32
 	// streams holds the open streams by ID, from Open and from the peer.
 	// Close and an RST from the peer remove a stream.
 	streams map[uint32]*Stream
-
 	// unansweredOpens holds the ID of each stream that has an element in
 	// openSlots. The value is true after delayRST. It is not a field of Stream,
 	// because the answer can arrive after Close has removed the stream.
 	unansweredOpens map[uint32]bool
+	// acceptQueue holds the streams that the peer opened and that Accept has
+	// not taken yet.
+	acceptQueue []*Stream
+
+	// openSlots has one element for each stream from Open that can be in the
+	// accept queue of the peer: the peer has sent no frame for it, and this
+	// end has sent no RST. Open waits while openSlots is full.
+	openSlots chan struct{}
+
+	// acceptEvent has one element while acceptQueue can have a stream.
+	acceptEvent chan struct{}
 
 	// closedEvent is closed when the session has ended: see isEnded. Close
 	// closes it with streamsLock held, and Open looks at it with streamsLock
 	// held. Thus Close knows the stream of each Open, or Open sees the end.
 	closedEvent chan struct{}
+	closeOnce   sync.Once
 
-	// goAwayEvent is closed when the peer has sent a go away with code 0.
+	// goAwayEvent is closed when the peer has sent a go away with code 0. The
+	// peer can send more than one.
 	goAwayEvent chan struct{}
+	goAwayOnce  sync.Once
 
 	// unansweredPings is the number of pings that keepAlive has sent since
 	// the last data from the peer.
@@ -129,16 +124,16 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 		nextStreamID = 2
 	}
 	s := &Session{
-		acceptEvent:     make(chan struct{}, 1),
-		sendQueue:       make(chan header, sendBacklog),
-		openSlots:       make(chan struct{}, acceptBacklog),
+		conn:            conn,
+		isServer:        isServer,
 		writeLock:       make(chan struct{}, 1),
 		largeFrameLock:  make(chan struct{}, 1),
-		conn:            conn,
+		sendQueue:       make(chan header, sendBacklog),
 		nextStreamID:    nextStreamID,
-		isServer:        isServer,
 		streams:         make(map[uint32]*Stream),
 		unansweredOpens: make(map[uint32]bool),
+		openSlots:       make(chan struct{}, acceptBacklog),
+		acceptEvent:     make(chan struct{}, 1),
 		closedEvent:     make(chan struct{}),
 		goAwayEvent:     make(chan struct{}),
 	}
@@ -146,14 +141,6 @@ func newSession(conn io.ReadWriteCloser, isServer bool) *Session {
 	s.firstPingAt = time.Now()
 	s.enqueue(header{Type: typePing, Flags: flagSYN})
 	return s
-}
-
-// deleteStream removes the stream with this ID from streams. The caller must
-// not hold stateLock or streamsLock.
-func (s *Session) deleteStream(id uint32) {
-	s.streamsLock.Lock()
-	delete(s.streams, id)
-	s.streamsLock.Unlock()
 }
 
 // Open starts a new stream. It does not wait until the peer accepts the stream.
@@ -169,17 +156,31 @@ func (s *Session) Open() (*Stream, error) {
 	case <-s.goAwayEvent:
 	}
 
-	// When more than one case is ready, select takes one at random. The
-	// checks below choose the error in a fixed order.
-	s.streamsLock.Lock()
-	if s.isEnded() {
-		s.streamsLock.Unlock()
-		return nil, ErrSessionClosed
+	stream, err := s.addOpenStream()
+	if err != nil {
+		return nil, err
 	}
 
+	err = s.writeFrame(windowUpdate(stream.id, flagSYN, stream.growInitialWindow()), nil)
+	if err != nil {
+		return nil, err
+	}
+	return stream, nil
+}
+
+// addOpenStream makes the next stream of Open and adds it to the two maps. The
+// peer can answer before the write of the SYN returns, so this comes first.
+func (s *Session) addOpenStream() (*Stream, error) {
+	s.streamsLock.Lock()
+	defer s.streamsLock.Unlock()
+
+	// When more than one case is ready, the select in Open takes one at
+	// random. These checks choose the error in a fixed order.
+	if s.isEnded() {
+		return nil, ErrSessionClosed
+	}
 	select {
 	case <-s.goAwayEvent:
-		s.streamsLock.Unlock()
 		return nil, ErrGoAway
 	default:
 	}
@@ -187,30 +188,46 @@ func (s *Session) Open() (*Stream, error) {
 	// Stop before the ID wraps around: a second SYN for an old ID would end
 	// the session. The slot goes back, so that the other Opens that wait
 	// return the same error.
-	streamID := s.nextStreamID
-	if streamID > math.MaxUint32-2 {
-		s.streamsLock.Unlock()
+	id := s.nextStreamID
+	if id > math.MaxUint32-2 {
 		<-s.openSlots
 		return nil, ErrStreamsExhausted
 	}
-
 	s.nextStreamID += 2
 
-	h := header{Type: typeWindowUpdate, Flags: flagSYN, StreamID: streamID}
-	stream := newStream(streamID, s)
-
-	// The peer can answer before writeFrame returns, so the stream goes into
-	// the two maps first.
-	s.streams[h.StreamID] = stream
-	s.unansweredOpens[h.StreamID] = false
-	s.streamsLock.Unlock()
-
-	h.Length = stream.growInitialWindow()
-	err := s.writeFrame(h, nil)
-	if err != nil {
-		return nil, err
-	}
+	stream := newStream(id, s)
+	s.streams[id] = stream
+	s.unansweredOpens[id] = false
 	return stream, nil
+}
+
+// releaseOpenSlot gives the slot of a stream from Open back, if it has one.
+// It does not wait: each ID in unansweredOpens has one element in openSlots.
+// It returns true if the caller must send the RST that delayRST held back.
+func (s *Session) releaseOpenSlot(id uint32) bool {
+	s.streamsLock.Lock()
+	defer s.streamsLock.Unlock()
+
+	needsRST, ok := s.unansweredOpens[id]
+	if ok {
+		delete(s.unansweredOpens, id)
+		<-s.openSlots
+	}
+	return needsRST
+}
+
+// delayRST holds the RST of Close back until the peer answers the stream: a
+// peer can send no answer after an RST. It returns false if the peer has
+// answered.
+func (s *Session) delayRST(id uint32) bool {
+	s.streamsLock.Lock()
+	defer s.streamsLock.Unlock()
+
+	_, ok := s.unansweredOpens[id]
+	if ok {
+		s.unansweredOpens[id] = true
+	}
+	return ok
 }
 
 // Accept waits for the next stream that the peer opened. An error means that
@@ -231,21 +248,11 @@ func (s *Session) Accept() (*Stream, error) {
 			continue
 		}
 
-		h := header{Type: typeWindowUpdate, Flags: flagACK, StreamID: stream.id, Length: stream.growInitialWindow()}
-		err := s.writeFrame(h, nil)
+		err := s.writeFrame(windowUpdate(stream.id, flagACK, stream.growInitialWindow()), nil)
 		if err != nil {
 			return nil, err
 		}
-
 		return stream, nil
-	}
-}
-
-// wakeAccept lets one Accept look at acceptQueue. It does not wait.
-func (s *Session) wakeAccept() {
-	select {
-	case s.acceptEvent <- struct{}{}:
-	default:
 	}
 }
 
@@ -267,6 +274,14 @@ func (s *Session) nextAccept() *Stream {
 	return stream
 }
 
+// wakeAccept lets one Accept look at acceptQueue. It does not wait.
+func (s *Session) wakeAccept() {
+	select {
+	case s.acceptEvent <- struct{}{}:
+	default:
+	}
+}
+
 // dropUnaccepted removes stream from acceptQueue, if Accept has not taken it.
 func (s *Session) dropUnaccepted(stream *Stream) {
 	s.streamsLock.Lock()
@@ -275,6 +290,14 @@ func (s *Session) dropUnaccepted(stream *Stream) {
 	if i := slices.Index(s.acceptQueue, stream); i >= 0 {
 		s.acceptQueue = slices.Delete(s.acceptQueue, i, i+1)
 	}
+}
+
+// deleteStream removes the stream with this ID from streams. The caller must
+// not hold stateLock or streamsLock.
+func (s *Session) deleteStream(id uint32) {
+	s.streamsLock.Lock()
+	delete(s.streams, id)
+	s.streamsLock.Unlock()
 }
 
 // Close ends the session and closes the connection. It does not wait until
@@ -291,9 +314,8 @@ func (s *Session) Close() error {
 		s.streamsLock.Lock()
 		streams := s.streams
 		s.streams = nil
-		close(s.closedEvent)
-
 		s.acceptQueue = nil
+		close(s.closedEvent)
 		s.streamsLock.Unlock()
 
 		// Wake each Read, and each Write that waits for window.
