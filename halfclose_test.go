@@ -202,8 +202,9 @@ func endWhileWriting(t *testing.T, end func(*Stream) error, mark header, stopped
 				return 0, end(st)
 			}))
 		}
-		// When all calls have returned, the session sends nothing more for
-		// stream 1. A new stream marks that point on the connection.
+		// When all calls have returned, the session sends no more data for
+		// stream 1. A new stream marks that point on the connection. Only the
+		// RST can come after it, because Close does not wait for the RST.
 		finished := start(func() (int, error) {
 			written := 0
 			for _, c := range calls {
@@ -218,14 +219,13 @@ func endWhileWriting(t *testing.T, end func(*Stream) error, mark header, stopped
 		})
 
 		endAt := 1 + round*7%40
-		received, sawMark := 0, false
-		for {
+		received, sawMark, sawSYN := 0, false, false
+		for !sawSYN || !sawMark && !markIsLast {
 			h := p.read()
-			if h == sentSYN(3) {
-				break
-			}
-			isData := h.Type == typeData && h.StreamID == 1 && h.Flags == 0 && h.Length > 0
+			isData := !sawSYN && h.Type == typeData && h.StreamID == 1 && h.Flags == 0 && h.Length > 0
 			switch {
+			case h == sentSYN(3):
+				sawSYN = true
 			case h == mark && !sawMark:
 				sawMark = true
 			case isData && !(sawMark && markIsLast):
