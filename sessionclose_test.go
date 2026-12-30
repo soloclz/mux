@@ -716,14 +716,21 @@ func TestSessionCloseNoWait(t *testing.T) {
 // connection takes time. Such a frame must not make Read return data, io.EOF
 // or a different error after Read returned ErrSessionClosed.
 func TestSessionCloseLateFrames(t *testing.T) {
+	data := header{Type: typeData, StreamID: 1, Length: 4}
+	dataFIN := header{Type: typeData, Flags: flagFIN, StreamID: 1, Length: 4}
 	late := []struct {
-		name   string
+		name string
+		// early arrives before Close. When it ends in a payload, the session
+		// has found the stream and waits for the other bytes.
+		early  []byte
 		frames []byte
 	}{
-		{"data", slices.Concat(encoded(header{Type: typeData, StreamID: 1, Length: 4}), []byte("late"))},
-		{"FIN", encoded(fin(1))},
-		{"data and FIN", slices.Concat(encoded(header{Type: typeData, StreamID: 1, Length: 4}), []byte("late"), encoded(fin(1)))},
-		{"RST", encoded(rst(1))},
+		{"data", nil, slices.Concat(encoded(data), []byte("late"))},
+		{"FIN", nil, encoded(fin(1))},
+		{"data and FIN", nil, slices.Concat(encoded(data), []byte("late"), encoded(fin(1)))},
+		{"RST", nil, encoded(rst(1))},
+		{"the end of a payload", slices.Concat(encoded(data), []byte("l")), []byte("ate")},
+		{"the end of a payload with FIN", slices.Concat(encoded(dataFIN), []byte("l")), []byte("ate")},
 	}
 	for _, l := range late {
 		t.Run(l.name, func(t *testing.T) {
@@ -731,6 +738,7 @@ func TestSessionCloseLateFrames(t *testing.T) {
 			conn := newSlowCloseConn(t, inner)
 			s := Client(conn)
 			st := openStream(t, s, p, 1)
+			p.writeBytes(l.early)
 
 			closed := start(func() (struct{}, error) { return struct{}{}, s.Close() })
 			select {
@@ -753,6 +761,50 @@ func TestSessionCloseLateFrames(t *testing.T) {
 			await(t, "Close of the session", closed)
 		})
 	}
+}
+
+// TestSessionCloseReleases checks that a session that has ended keeps no
+// streams. Each Stream refers to its session, so a program that holds one
+// Stream would also hold the data of all the others.
+func TestSessionCloseReleases(t *testing.T) {
+	expectNone := func(t *testing.T, s *Session) {
+		t.Helper()
+		if n, queued := streamCount(s), len(s.acceptQueue); n != 0 || queued != 0 {
+			t.Fatalf("the session keeps %d streams and %d in the accept queue, want none", n, queued)
+		}
+	}
+
+	t.Run("streams that wait for Accept", func(t *testing.T) {
+		conn, p := newPeer(t)
+		s := Client(conn)
+		for _, id := range []uint32{2, 4, 6} {
+			p.write(syn(id))
+			p.writeData(id, []byte("hello"))
+		}
+		p.sync()
+
+		closeSession(t, s)
+		expectNone(t, s)
+	})
+	t.Run("SYN after Close", func(t *testing.T) {
+		inner, p := newPeer(t)
+		conn := newSlowCloseConn(t, inner)
+		s := Client(conn)
+
+		closed := start(func() (struct{}, error) { return struct{}{}, s.Close() })
+		select {
+		case <-conn.entered:
+		case <-time.After(wait):
+			t.Fatalf("the session did not call Close on the connection within %v", wait)
+		}
+		// The session does not have to read this, so do not wait for it.
+		go p.conn.Write(encoded(syn(2)))
+		time.Sleep(quiet)
+		expectNone(t, s)
+
+		conn.release()
+		await(t, "Close of the session", closed)
+	})
 }
 
 // encoded returns the bytes of h.

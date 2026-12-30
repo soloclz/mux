@@ -154,6 +154,10 @@ func (s *Session) receiveSYN(h header) error {
 	s.streamsLock.Lock()
 	defer s.streamsLock.Unlock()
 
+	if s.isEnded() {
+		return ErrSessionClosed
+	}
+
 	// The peer must not open the same stream twice.
 	if s.streams[h.StreamID] != nil {
 		return errProtocol

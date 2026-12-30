@@ -166,6 +166,8 @@ func FuzzReceive(f *testing.F) {
 		if _, err := s.Open(); err != nil {
 			t.Fatal(err)
 		}
+		// receive ends with Close, which would drop the streams to check.
+		s.closeOnce.Do(func() {})
 		s.receive()
 		for id, st := range s.streams {
 			// No Accept has taken the streams of the peer, so only the stream

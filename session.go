@@ -2,9 +2,7 @@ package mux
 
 import (
 	"io"
-	"maps"
 	"math"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -248,8 +246,17 @@ func (s *Session) Close() error {
 		// This step comes first: a goroutine that wakes calls isEnded or
 		// Open, and must see the end. For streamsLock see closedEvent.
 		s.streamsLock.Lock()
-		streams := slices.Collect(maps.Values(s.streams))
+		streams := s.streams
+		s.streams = nil
 		close(s.closedEvent)
+
+		// Accept can take the last stream at the same time, so do not wait for one.
+		for len(s.acceptQueue) > 0 {
+			select {
+			case <-s.acceptQueue:
+			default:
+			}
+		}
 		s.streamsLock.Unlock()
 
 		// Wake each Read, and each Write that waits for window.
