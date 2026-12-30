@@ -99,7 +99,9 @@ type Session struct {
 }
 
 // Client returns a Session for one end of conn. The other end must use Server.
-// The Session reads from conn, and closes conn when it ends.
+// The Session reads from conn, and closes conn when it ends. It can call Read,
+// Write and Close of conn at the same time. After Close, each Read and Write of
+// conn must return, also one that waits.
 func Client(conn io.ReadWriteCloser) *Session {
 	s := newSession(conn, false)
 	go s.receive()

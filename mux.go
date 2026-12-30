@@ -77,7 +77,8 @@ var (
 	ErrStreamClosed = errors.New("mux: read/write on closed stream")
 	// ErrStreamReset is the error of Read, Write and CloseWrite after the peer
 	// has called Close on the stream, or has refused the stream because too
-	// many streams wait for its Accept.
+	// many streams wait for its Accept. If the peer called CloseWrite first,
+	// Read returns io.EOF instead.
 	ErrStreamReset = errors.New("mux: read/write on reset stream")
 
 	// ErrSessionClosed is the error of Open, Accept, Read, Write and
