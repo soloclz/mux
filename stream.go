@@ -179,34 +179,19 @@ func (st *Stream) writeErrLocked() error {
 	return nil
 }
 
-// deliver adds p to unread and wakes the goroutines that wait in Read. It
-// drops data that arrives after a FIN, an RST or Close.
+// deliver records the payload and FIN of one frame together. A Read that
+// takes the last bytes must also see the FIN to skip the window update.
 //
-// After the end of the session deliver, receiveFIN and receiveRST change
-// nothing: Read can have returned ErrSessionClosed, and must not return
-// something else after that.
-func (st *Stream) deliver(p []byte) {
+// It drops what comes after a FIN, an RST, Close or the end of the session:
+// Read may already have returned an error.
+func (st *Stream) deliver(p []byte, fin bool) {
 	st.stateLock.Lock()
 	defer st.stateLock.Unlock()
-	if st.session.isEnded() {
+	if st.session.isEnded() || st.readErr != nil {
 		return
 	}
-	if st.readErr == nil {
-		st.unread.Write(p)
-	}
-
-	st.cond.Broadcast()
-}
-
-// receiveFIN records that the peer sends no more data, and wakes the
-// goroutines that wait in Read.
-func (st *Stream) receiveFIN() {
-	st.stateLock.Lock()
-	defer st.stateLock.Unlock()
-	if st.session.isEnded() {
-		return
-	}
-	if st.readErr == nil {
+	st.unread.Write(p)
+	if fin {
 		st.readErr = io.EOF
 	}
 	st.cond.Broadcast()
@@ -263,7 +248,7 @@ func (st *Stream) fitsWindow(n uint32) bool {
 // the peer had no right to send. It does not hold stateLock while it reads,
 // because the payload can take a long time to arrive. An error ends the
 // session.
-func (st *Stream) receiveData(r io.Reader, length uint32) error {
+func (st *Stream) receiveData(r io.Reader, length uint32, fin bool) error {
 	if !st.fitsWindow(length) {
 		return errProtocol
 	}
@@ -275,7 +260,7 @@ func (st *Stream) receiveData(r io.Reader, length uint32) error {
 	}
 
 	// deliver copies payload, so the next frame can use the memory again.
-	st.deliver(payload)
+	st.deliver(payload, fin)
 
 	return nil
 }

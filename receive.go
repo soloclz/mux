@@ -87,21 +87,15 @@ func (s *Session) receiveStreamFrame(r io.Reader, h header) error {
 		stream.receiveRST()
 	}
 
-	if h.Type == typeWindowUpdate {
-		stream.addSendWindow(h.Length)
-	}
-
+	fin := h.Flags&flagFIN != 0
 	if h.Type == typeData {
-		if err := stream.receiveData(r, h.Length); err != nil {
-			return err
-		}
+		return stream.receiveData(r, h.Length, fin)
 	}
 
-	// FIN comes after the payload of its frame.
-	if h.Flags&flagFIN != 0 {
-		stream.receiveFIN()
+	stream.addSendWindow(h.Length)
+	if fin {
+		stream.deliver(nil, true)
 	}
-
 	return nil
 }
 

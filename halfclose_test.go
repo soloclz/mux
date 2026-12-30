@@ -365,6 +365,14 @@ func TestFINFrames(t *testing.T) {
 		}
 		expectEOF(t, st)
 	})
+	t.Run("FIN on a data frame with a truncated payload", func(t *testing.T) {
+		conn, p := newPeer(t)
+		st := openStream(t, Client(conn), p, 1)
+
+		p.writeFrame(header{Type: typeData, Flags: flagFIN, StreamID: 1, Length: 2}, []byte("x"))
+		p.conn.Close()
+		expectErr(t, "Read", startRead(st, 2), ErrSessionClosed)
+	})
 	t.Run("FIN on a data frame without payload", func(t *testing.T) {
 		conn, p := newPeer(t)
 		st := openStream(t, Client(conn), p, 1)

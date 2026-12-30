@@ -764,6 +764,37 @@ func TestWindowUpdate(t *testing.T) {
 		expectEOF(t, st)
 		p.expectQuiet("the peer sent its FIN")
 	})
+	// The last byte would trigger a window update if a waiting Read could
+	// take it before the session records the FIN on the same frame.
+	bubble(t, "no update for data with FIN", func(t *testing.T) {
+		conn, p := newPeer(t)
+		s := Client(conn)
+		b := pattern(1, minUpdate-1)
+		// One round seldom hits the race. All rounds together must take less
+		// than keepAliveInterval, because expectQuiet fails on a ping.
+		for round := range 100 {
+			id := uint32(2*round + 1)
+			st := openStream(t, s, p, id)
+			p.writeData(id, b)
+			expectData(t, st, b)
+
+			var reads [16]<-chan result[[]byte]
+			for i := range reads {
+				reads[i] = start(func() ([]byte, error) { return io.ReadAll(st) })
+			}
+			synctest.Wait()
+			p.writeFrame(header{Type: typeData, Flags: flagFIN, StreamID: id, Length: 1}, []byte("x"))
+			p.expectQuiet("the last byte arrived with FIN")
+
+			var got []byte
+			for _, r := range reads {
+				got = append(got, await(t, "ReadAll", r)...)
+			}
+			if string(got) != "x" {
+				t.Fatalf("ReadAll returned %q in total, want %q", got, "x")
+			}
+		}
+	})
 	// Read must not hold the lock that the receive goroutine needs while it
 	// writes the update to the connection.
 	t.Run("the session takes frames while Read sends the update", func(t *testing.T) {
