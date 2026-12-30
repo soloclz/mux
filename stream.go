@@ -79,15 +79,6 @@ func newStream(id uint32, s *Session) *Stream {
 	return &stream
 }
 
-// wake wakes the goroutines that wait on cond. Without stateLock, a goroutine
-// that has looked at the state and does not wait yet would miss the
-// Broadcast.
-func (st *Stream) wake() {
-	st.stateLock.Lock()
-	st.cond.Broadcast()
-	st.stateLock.Unlock()
-}
-
 // growInitialWindow raises fullWindow from initialWindow to windowSize for a
 // new stream and returns the number of bytes that it added. Call it before
 // the peer gets that number, because the peer can use the window immediately.
@@ -98,6 +89,96 @@ func (st *Stream) growInitialWindow() uint32 {
 	extra := uint32(windowSize - initialWindow)
 	st.fullWindow += extra
 	return extra
+}
+
+// Read copies data from the peer into p. It waits until at least one byte is
+// available, and can return fewer bytes than len(p).
+//
+// After CloseWrite of the peer, Read returns the data that arrived and then
+// io.EOF. If the peer calls Close without CloseWrite, Read returns
+// ErrStreamReset, and the data that no Read took is lost. After the end of the
+// session Read returns the data that arrived and then ErrSessionClosed.
+func (st *Stream) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+
+	n, delta, err := st.read(p)
+
+	// read holds stateLock, so the write is here. Read does not return its
+	// error: the bytes in p are good. writeFrame has ended the session, so a
+	// later Read returns the error.
+	if delta > 0 {
+		st.session.writeFrame(windowUpdate(st.id, 0, delta), nil)
+	}
+	return n, err
+}
+
+// read is the part of Read that needs stateLock. n is the number of bytes that
+// it copied into p, and delta is the window that Read must give to the peer.
+//
+// delta is 0 after the FIN of the peer. The peer can have closed
+// the connection then, and a write that fails would end the session while
+// unread still has data.
+func (st *Stream) read(p []byte) (n int, delta uint32, err error) {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	for st.unread.Len() == 0 {
+		if st.readErr != nil {
+			return 0, 0, st.readErr
+		}
+		// This check is after readErr, because a peer can close the
+		// connection immediately after its FIN, and Read must then return
+		// io.EOF.
+		if st.session.isEnded() {
+			return 0, 0, ErrSessionClosed
+		}
+		st.cond.Wait()
+	}
+
+	n, _ = st.unread.Read(p) // no error, because unread has data
+	st.unreturned += uint32(n)
+	if st.unreturned < minWindowUpdate || st.readErr != nil {
+		return n, 0, nil
+	}
+
+	delta = st.unreturned + st.growAfterLapLocked()
+	st.unreturned = 0
+	return n, delta, nil
+}
+
+// growAfterLapLocked doubles the window, up to maxWindowSize, when it can be
+// too small, and returns the number of bytes that it added. The caller must
+// hold stateLock.
+//
+// A lap is the time in which Read gives back one full window. If it takes
+// about one round trip, the window can be the limit. If it takes longer,
+// something else is slow, and more window would only make a queue. The first
+// lap has no start and looks long.
+func (st *Stream) growAfterLapLocked() uint32 {
+	st.lapBytes += st.unreturned
+	if st.lapBytes < st.fullWindow {
+		return 0
+	}
+
+	now := time.Now()
+	lapTime := now.Sub(st.lapStartAt)
+	st.lapStartAt = now
+	st.lapBytes = 0
+
+	rtt := time.Duration(st.session.rtt.Load())
+	if lapTime >= rtt*3/2 {
+		return 0
+	}
+	// A lap takes one round trip or more, so rtt was too long.
+	if lapTime < rtt {
+		st.session.rtt.Store(int64(lapTime))
+	}
+
+	grow := min(st.fullWindow, maxWindowSize-st.fullWindow)
+	st.fullWindow += grow
+	return grow
 }
 
 // Write sends p to the peer. It returns when all of p is written to the
@@ -175,192 +256,6 @@ func (st *Stream) writeErrLocked() error {
 	return nil
 }
 
-// deliver records the payload and FIN of one frame together. A Read that
-// takes the last bytes must also see the FIN to skip the window update.
-//
-// It drops what comes after a FIN, an RST, Close or the end of the session:
-// Read may already have returned an error.
-func (st *Stream) deliver(p []byte, fin bool) {
-	st.stateLock.Lock()
-	defer st.stateLock.Unlock()
-
-	if st.session.isEnded() || st.readErr != nil {
-		return
-	}
-	st.unread.Write(p)
-	if fin {
-		st.readErr = io.EOF
-	}
-	st.cond.Broadcast()
-}
-
-// receiveRST records that the peer has ended the stream, wakes the goroutines
-// that wait, and removes the stream from the session. It drops the data that
-// no Read took, but not after a FIN, because then no data is missing.
-func (st *Stream) receiveRST() {
-	st.stateLock.Lock()
-	if st.session.isEnded() || st.writeErr != nil {
-		st.stateLock.Unlock()
-		return
-	}
-
-	st.writeErr = ErrStreamReset
-	dropped := st.readErr == nil
-	if dropped {
-		st.readErr = ErrStreamReset
-		st.unread = bytes.Buffer{}
-	}
-	st.cond.Broadcast()
-	st.stateLock.Unlock()
-
-	st.session.deleteStream(st.id)
-	if dropped {
-		st.session.dropUnaccepted(st)
-	}
-}
-
-// addSendWindow adds the n bytes of a window update from the peer to
-// sendWindow. It does not look for an overflow, which only stops the data to
-// the peer itself.
-func (st *Stream) addSendWindow(n uint32) {
-	st.stateLock.Lock()
-	defer st.stateLock.Unlock()
-
-	st.sendWindow += n
-	st.cond.Broadcast()
-}
-
-// fitsWindow reports whether the peer can send n more bytes. If not, the peer
-// broke the protocol. A payload that deliver drops uses no window.
-func (st *Stream) fitsWindow(n uint32) bool {
-	st.stateLock.Lock()
-	defer st.stateLock.Unlock()
-
-	return uint32(st.unread.Len())+st.unreturned+n <= st.fullWindow
-}
-
-// receiveData reads the payload of a data frame from r. It looks at the
-// window first, so that the session does not allocate memory for data that
-// the peer had no right to send. It does not hold stateLock while it reads,
-// because the payload can take a long time to arrive. An error ends the
-// session.
-func (st *Stream) receiveData(r io.Reader, length uint32, fin bool) error {
-	if !st.fitsWindow(length) {
-		return errProtocol
-	}
-
-	payload := st.session.payloadBuf(length)
-	_, err := io.ReadFull(r, payload)
-	if err != nil {
-		return err
-	}
-
-	// deliver copies payload, so the next frame can use the memory again.
-	st.deliver(payload, fin)
-	return nil
-}
-
-// Read copies data from the peer into p. It waits until at least one byte is
-// available, and can return fewer bytes than len(p).
-//
-// After CloseWrite of the peer, Read returns the data that arrived and then
-// io.EOF. If the peer calls Close without CloseWrite, Read returns
-// ErrStreamReset, and the data that no Read took is lost. After the end of the
-// session Read returns the data that arrived and then ErrSessionClosed.
-func (st *Stream) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-
-	n, delta, err := st.read(p)
-
-	// read holds stateLock, so the write is here. Read does not return its
-	// error: the bytes in p are good. writeFrame has ended the session, so a
-	// later Read returns the error.
-	if delta > 0 {
-		st.session.writeFrame(windowUpdate(st.id, 0, delta), nil)
-	}
-	return n, err
-}
-
-// read is the part of Read that needs stateLock. n is the number of bytes that
-// it copied into p, and delta is the window that Read must give to the peer.
-//
-// delta is 0 after the FIN of the peer. The peer can have closed
-// the connection then, and a write that fails would end the session while
-// unread still has data.
-func (st *Stream) read(p []byte) (n int, delta uint32, err error) {
-	st.stateLock.Lock()
-	defer st.stateLock.Unlock()
-
-	for st.unread.Len() == 0 {
-		if st.readErr != nil {
-			return 0, 0, st.readErr
-		}
-		// This check is after readErr, because a peer can close the
-		// connection immediately after its FIN, and Read must then return
-		// io.EOF.
-		if st.session.isEnded() {
-			return 0, 0, ErrSessionClosed
-		}
-		st.cond.Wait()
-	}
-
-	n, _ = st.unread.Read(p) // no error, because unread has data
-	st.unreturned += uint32(n)
-	if st.unreturned < minWindowUpdate || st.readErr != nil {
-		return n, 0, nil
-	}
-
-	delta = st.unreturned + st.growAfterLapLocked()
-	st.unreturned = 0
-	return n, delta, nil
-}
-
-// releaseBuffer frees the memory of unread if it is empty. If not, the stream
-// would keep the memory of its largest burst until Close.
-func (st *Stream) releaseBuffer() {
-	st.stateLock.Lock()
-	defer st.stateLock.Unlock()
-
-	if st.unread.Len() == 0 {
-		st.unread = bytes.Buffer{}
-	}
-}
-
-// growAfterLapLocked doubles the window, up to maxWindowSize, when it can be
-// too small, and returns the number of bytes that it added. The caller must
-// hold stateLock.
-//
-// A lap is the time in which Read gives back one full window. If it takes
-// about one round trip, the window can be the limit. If it takes longer,
-// something else is slow, and more window would only make a queue. The first
-// lap has no start and looks long.
-func (st *Stream) growAfterLapLocked() uint32 {
-	st.lapBytes += st.unreturned
-	if st.lapBytes < st.fullWindow {
-		return 0
-	}
-
-	now := time.Now()
-	lapTime := now.Sub(st.lapStartAt)
-	st.lapStartAt = now
-	st.lapBytes = 0
-
-	rtt := time.Duration(st.session.rtt.Load())
-	if lapTime >= rtt*3/2 {
-		return 0
-	}
-	// A lap takes one round trip or more, so rtt was too long.
-	if lapTime < rtt {
-		st.session.rtt.Store(int64(lapTime))
-	}
-
-	grow := min(st.fullWindow, maxWindowSize-st.fullWindow)
-	st.fullWindow += grow
-	return grow
-}
-
 // CloseWrite tells the peer that this end sends no more data: the peer reads
 // the data that Write sent before, and then io.EOF. Read continues to work.
 // CloseWrite waits for a Write that is in progress. A second call does nothing.
@@ -423,4 +318,109 @@ func (st *Stream) Close() error {
 		st.session.releaseOpenSlot(st.id)
 	}()
 	return nil
+}
+
+// receiveData reads the payload of a data frame from r. It looks at the
+// window first, so that the session does not allocate memory for data that
+// the peer had no right to send. It does not hold stateLock while it reads,
+// because the payload can take a long time to arrive. An error ends the
+// session.
+func (st *Stream) receiveData(r io.Reader, length uint32, fin bool) error {
+	if !st.fitsWindow(length) {
+		return errProtocol
+	}
+
+	payload := st.session.payloadBuf(length)
+	_, err := io.ReadFull(r, payload)
+	if err != nil {
+		return err
+	}
+
+	// deliver copies payload, so the next frame can use the memory again.
+	st.deliver(payload, fin)
+	return nil
+}
+
+// fitsWindow reports whether the peer can send n more bytes. If not, the peer
+// broke the protocol. A payload that deliver drops uses no window.
+func (st *Stream) fitsWindow(n uint32) bool {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	return uint32(st.unread.Len())+st.unreturned+n <= st.fullWindow
+}
+
+// deliver records the payload and FIN of one frame together. A Read that
+// takes the last bytes must also see the FIN to skip the window update.
+//
+// It drops what comes after a FIN, an RST, Close or the end of the session:
+// Read may already have returned an error.
+func (st *Stream) deliver(p []byte, fin bool) {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	if st.session.isEnded() || st.readErr != nil {
+		return
+	}
+	st.unread.Write(p)
+	if fin {
+		st.readErr = io.EOF
+	}
+	st.cond.Broadcast()
+}
+
+// receiveRST records that the peer has ended the stream, wakes the goroutines
+// that wait, and removes the stream from the session. It drops the data that
+// no Read took, but not after a FIN, because then no data is missing.
+func (st *Stream) receiveRST() {
+	st.stateLock.Lock()
+	if st.session.isEnded() || st.writeErr != nil {
+		st.stateLock.Unlock()
+		return
+	}
+
+	st.writeErr = ErrStreamReset
+	dropped := st.readErr == nil
+	if dropped {
+		st.readErr = ErrStreamReset
+		st.unread = bytes.Buffer{}
+	}
+	st.cond.Broadcast()
+	st.stateLock.Unlock()
+
+	st.session.deleteStream(st.id)
+	if dropped {
+		st.session.dropUnaccepted(st)
+	}
+}
+
+// addSendWindow adds the n bytes of a window update from the peer to
+// sendWindow. It does not look for an overflow, which only stops the data to
+// the peer itself.
+func (st *Stream) addSendWindow(n uint32) {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	st.sendWindow += n
+	st.cond.Broadcast()
+}
+
+// wake wakes the goroutines that wait on cond. Without stateLock, a goroutine
+// that has looked at the state and does not wait yet would miss the
+// Broadcast.
+func (st *Stream) wake() {
+	st.stateLock.Lock()
+	st.cond.Broadcast()
+	st.stateLock.Unlock()
+}
+
+// releaseBuffer frees the memory of unread if it is empty. If not, the stream
+// would keep the memory of its largest burst until Close.
+func (st *Stream) releaseBuffer() {
+	st.stateLock.Lock()
+	defer st.stateLock.Unlock()
+
+	if st.unread.Len() == 0 {
+		st.unread = bytes.Buffer{}
+	}
 }
