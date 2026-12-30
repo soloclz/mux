@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -45,16 +46,21 @@ func (p *peer) expectFrame(want header) {
 
 // flood writes frame(0), frame(1), ... to the session and reads nothing. It
 // returns the number of frames that the session read before it closed the
-// connection. It fails the test if the session stops reading without that,
-// or reads limit frames.
+// connection. It fails the test if the session waits longer than
+// enqueueTimeout for the peer, or reads limit frames. Call it in a bubble.
 func flood(t *testing.T, p *peer, limit int, frame func(i int) header) int {
 	t.Helper()
+	time.Sleep(time.Second) // Do not end at the same time as a tick of keepAlive.
 	for i := range limit {
 		b := frame(i).encode()
-		p.conn.SetWriteDeadline(time.Now().Add(wait))
+		began := time.Now()
+		p.conn.SetWriteDeadline(began.Add(enqueueTimeout + wait))
 		if _, err := p.conn.Write(b[:]); err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("the session did not read frame number %d within %v: it waits until the peer reads", i+1, wait)
+				t.Fatalf("the session did not read frame number %d and did not end within %v", i+1, enqueueTimeout+wait)
+			}
+			if got := time.Since(began); got != enqueueTimeout {
+				t.Fatalf("the session ended after a wait of %v, want %v", got, enqueueTimeout)
 			}
 			return i
 		}
@@ -160,9 +166,8 @@ func TestPingNoWait(t *testing.T) {
 		awaitStream(t, "Open", open)
 	})
 	// A peer that sends pings and reads nothing must not make the session
-	// keep more and more replies, and must not stop the goroutine that
-	// reads. The session ends.
-	t.Run("pings from a peer that reads nothing", func(t *testing.T) {
+	// keep more and more replies. The session waits, then ends.
+	bubble(t, "pings from a peer that reads nothing", func(t *testing.T) {
 		conn, p := newPeer(t)
 		Client(conn)
 
@@ -463,14 +468,69 @@ func TestAcceptBacklog(t *testing.T) {
 // the session: the RSTs that cannot go out have the same limit as the replies
 // to pings.
 func TestSYNFlood(t *testing.T) {
-	conn, p := newPeer(t)
-	Client(conn)
+	synctest.Test(t, func(t *testing.T) {
+		conn, p := newPeer(t)
+		Client(conn)
 
-	n := flood(t, p, acceptBacklog+maxPending, func(i int) header { return syn(2 + 2*uint32(i)) })
-	if n < acceptBacklog+minPending {
-		t.Fatalf("the session ended after %d streams, want %d or more: %d that wait for Accept and %d that get an RST", n, acceptBacklog+minPending, acceptBacklog, minPending)
-	}
-	expectOneClose(t, conn)
+		n := flood(t, p, acceptBacklog+maxPending, func(i int) header { return syn(2 + 2*uint32(i)) })
+		if n < acceptBacklog+minPending {
+			t.Fatalf("the session ended after %d streams, want %d or more: %d that wait for Accept and %d that get an RST", n, acceptBacklog+minPending, acceptBacklog, minPending)
+		}
+		expectOneClose(t, conn)
+	})
+}
+
+// TestSYNBurst checks a peer that opens more streams at one time than
+// acceptQueue and sendQueue hold, and reads late. The session continues, and
+// each stream above acceptBacklog gets its RST.
+func TestSYNBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, p := newPeer(t)
+		s := Client(conn)
+		st := openStream(t, s, p, 1)
+		id := fillAcceptQueue(p)
+
+		const refused = 3 * sendBacklog
+		p.conn.SetWriteDeadline(time.Time{})
+		go func() {
+			for i := range uint32(refused) {
+				b := syn(id + 2*i).encode()
+				p.conn.Write(b[:])
+			}
+		}()
+		time.Sleep(enqueueTimeout - time.Second)
+		if n := len(s.sendQueue); n != sendBacklog {
+			t.Errorf("%d frames wait in sendQueue, want %d", n, sendBacklog)
+		}
+
+		// Close needs streamsLock. A wait for that lock would stop the clock
+		// of the bubble, so call Close only if the lock is free.
+		closed := s.streamsLock.TryLock()
+		if closed {
+			s.streamsLock.Unlock()
+			st.Close()
+		} else {
+			t.Error("the session holds streamsLock while it waits for space in sendQueue")
+		}
+
+		// The RST of Close is somewhere between the others.
+		for i := uint32(0); i < refused; {
+			switch got := p.read(); {
+			case got == rst(1) && closed:
+				closed = false
+			case got == rst(id+2*i):
+				i++
+			default:
+				t.Fatalf("the session sent %+v, want the RST of stream %d", got, id+2*i)
+			}
+		}
+		if closed {
+			p.expectFrame(rst(1))
+		}
+		expectAlive(t, s)
+		p.write(ping(9))
+		p.expectFrame(pingReply(9))
+	})
 }
 
 // TestSessionGoroutines checks that a session leaves no goroutine behind
@@ -493,6 +553,13 @@ func TestSessionGoroutines(t *testing.T) {
 			id := fillAcceptQueue(p)
 			p.write(syn(id))
 			p.sync()
+		}},
+		// One reply is in a write, sendQueue is full, and the receive
+		// goroutine waits with one more.
+		{"full send queue", func(_ *Session, p *peer) {
+			for v := range uint32(sendBacklog + 2) {
+				p.write(ping(v))
+			}
 		}},
 		{"Accept that waits", func(s *Session, _ *peer) {
 			go s.Accept()

@@ -1,6 +1,9 @@
 package mux
 
-import "io"
+import (
+	"io"
+	"time"
+)
 
 // writeFrame writes one frame to conn in one Write: the header h and the
 // payload p, which can be nil. All writes to conn go through it. It can wait
@@ -46,14 +49,17 @@ func (s *Session) writeFrame(h header, p []byte) error {
 	return err
 }
 
-// enqueue puts h in sendQueue for writeQueued, and does not wait. After an
-// error the caller must end the session, because the peer would wait for a
-// frame that never comes.
+// enqueue puts h in sendQueue for writeQueued. If the queue is full, it waits
+// up to enqueueTimeout, so the caller must not hold a lock. After an error the
+// caller must end the session, because the peer would wait for a frame that
+// never comes.
 func (s *Session) enqueue(h header) error {
 	select {
 	case s.sendQueue <- h:
 		return nil
-	default:
+	case <-s.closedEvent:
+		return ErrSessionClosed
+	case <-time.After(enqueueTimeout):
 		return errSendQueueFull
 	}
 }

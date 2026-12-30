@@ -7,8 +7,8 @@ import (
 
 // receive reads frames from conn until the session ends. No other goroutine
 // reads, and no stream gets data while this one waits. Thus it must not write
-// to conn, lock writeLock or a sendLock, or wait for space in a queue. What
-// it wants to send goes to sendQueue.
+// to conn, or lock writeLock or a sendLock. What it wants to send goes to
+// sendQueue, and it waits only when that queue is full.
 //
 // Each method that handles a frame returns an error when the session must
 // end.
@@ -131,16 +131,29 @@ func (s *Session) receiveAnswer(h header) {
 	}
 }
 
-// receiveSYN puts a stream that the peer opens in acceptQueue and in streams,
-// or refuses it with an RST if the queue is full. It holds streamsLock for
-// the two steps, because the program can take the stream from the queue and
-// close it immediately, and Close must find it in streams.
+// receiveSYN adds a stream that the peer opens, or refuses it with an RST if
+// acceptQueue is full.
 func (s *Session) receiveSYN(h header) error {
 	// The client opens odd IDs and the server even IDs.
 	if (h.StreamID&1 == 0) == s.isServer {
 		return errProtocol
 	}
 
+	switch err := s.addAcceptStream(h.StreamID); err {
+	case nil:
+		s.wakeAccept()
+		return nil
+	case errAcceptQueueFull:
+		return s.refuseStream(h.StreamID)
+	default:
+		return err
+	}
+}
+
+// addAcceptStream puts a new stream in streams and in acceptQueue. It holds
+// streamsLock for the two steps, because the program can take the stream from
+// the queue and close it immediately, and Close must find it in streams.
+func (s *Session) addAcceptStream(id uint32) error {
 	s.streamsLock.Lock()
 	defer s.streamsLock.Unlock()
 
@@ -149,18 +162,17 @@ func (s *Session) receiveSYN(h header) error {
 	}
 
 	// The peer must not open the same stream twice.
-	if s.streams[h.StreamID] != nil {
+	if s.streams[id] != nil {
 		return errProtocol
 	}
 
 	if len(s.acceptQueue) == acceptBacklog {
-		return s.refuseStream(h.StreamID)
+		return errAcceptQueueFull
 	}
 
-	stream := newStream(h.StreamID, s)
-	s.streams[h.StreamID] = stream
+	stream := newStream(id, s)
+	s.streams[id] = stream
 	s.acceptQueue = append(s.acceptQueue, stream)
-	s.wakeAccept()
 	return nil
 }
 

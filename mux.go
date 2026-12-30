@@ -20,17 +20,23 @@
 // or close streams when there are too many.
 package mux
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // acceptBacklog is the number of streams that the peer can open before Accept
 // takes them. The session refuses a stream above that number. Open uses the
 // same limit for the peer: see openSlots.
 const acceptBacklog = 256
 
-// sendBacklog is the number of frames that can wait in sendQueue. When the
-// queue is full, the session ends: without a limit, a peer that does not read
-// could use all the memory.
+// sendBacklog is the number of frames that can wait in sendQueue. Without a
+// limit, a peer that does not read could use all the memory.
 const sendBacklog = 64
+
+// enqueueTimeout is how long a full sendQueue can stop the receive goroutine.
+// After that the session ends.
+const enqueueTimeout = 10 * time.Second
 
 // initialWindow is the window of a new stream in each direction. The yamux
 // specification gives this value.
@@ -91,9 +97,12 @@ var (
 	// errProtocol means that the peer sent a frame that the protocol does not
 	// permit.
 	errProtocol = errors.New("mux: protocol error")
-	// errSendQueueFull means that the peer asks for replies faster than it
-	// reads them.
+	// errSendQueueFull means that sendQueue was full for enqueueTimeout.
 	errSendQueueFull = errors.New("mux: send queue full")
 	// errPeerError means that the peer sent a GoAway with a code that is not 0.
 	errPeerError = errors.New("mux: peer reported an error")
+
+	// errAcceptQueueFull tells receiveSYN to refuse the stream. It does not
+	// end the session.
+	errAcceptQueueFull = errors.New("mux: accept queue full")
 )
