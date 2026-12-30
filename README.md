@@ -16,8 +16,6 @@ stream 5 ─┘                                              └─ stream 5
 go get github.com/soloclz/mux
 ```
 
-The API can change until version 1.
-
 ## Usage
 
 The connection can be any `io.ReadWriteCloser`. One end uses `Client` and the
